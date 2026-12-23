@@ -33,8 +33,18 @@ cd "$REPO_DIR"
 echo "==> [1/3] Sincronizando git (upstream -> $BRANCH)"
 git "${GIT_CRED[@]}" fetch --tags upstream
 git switch "$BRANCH"
-# --ff-only: falha de proposito se voce tiver commits locais divergentes em main
-git merge --ff-only "upstream/$BRANCH"
+# A normal merge, not --ff-only: main has commits of ours (version.md, docs/ci.md, this
+# script), so a fast-forward is never possible. A conflict undoes the merge and stops here.
+before="$(git rev-parse HEAD)"
+if ! git merge --no-edit "upstream/$BRANCH"; then
+  git merge --abort 2>/dev/null || true
+  echo "ERROR: merging upstream/$BRANCH failed; $BRANCH was left as it was. Merge it by hand, then run this again."
+  exit 1
+fi
+if [[ "$(git rev-parse HEAD)" != "$before" ]]; then
+  echo "!! A sync is a delivery: bump version.md and record the upstream point:"
+  echo "     $(git describe --tags --always "upstream/$BRANCH")"
+fi
 
 if [[ "$SYNC_FORK" == "1" ]]; then
   echo "==> Empurrando $BRANCH pro seu fork (origin) [best-effort]"
@@ -57,6 +67,7 @@ fi
 
 # ---- 3. Install -------------------------------------------------------------
 if [[ "$DO_INSTALL" == "1" ]]; then
+  # shellcheck disable=SC2012  # ls -t on purpose: we want the newest .deb
   deb="$(ls -t ./claude-desktop-unofficial_*_amd64.deb 2>/dev/null | head -1 || true)"
   [[ -n "$deb" ]] || { echo "ERRO: .deb nao encontrado (build falhou?)"; exit 1; }
   echo "==> [3/3] Instalando $deb"
