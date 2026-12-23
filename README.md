@@ -1,6 +1,6 @@
 # Claude Desktop for Linux
 
-This project repackages Claude Desktop for Linux formats Anthropic doesn't ship themselves: `.rpm` (Fedora/RHEL), distribution-agnostic AppImages, a Nix flake for NixOS, and an [AUR package](https://aur.archlinux.org/packages/claude-desktop-appimage) for Arch.
+This project repackages Claude Desktop for Linux formats Anthropic doesn't ship themselves: `.rpm` (Fedora/RHEL), distribution-agnostic AppImages, and a Nix flake for NixOS.
 
 On 2026-06-30 Anthropic shipped a first-party Claude Desktop for Linux beta, distributed as a `.deb` (amd64 and arm64) from their own APT repository. Since v3.0.0, this project repackages that official Linux `.deb`. It no longer repackages the Windows installer.
 
@@ -12,9 +12,21 @@ The official `.deb` covers one packaging target. What it leaves out is a long ta
 
 ---
 
+## Maintainership
+
+As of September 2026, [@sabiut](https://github.com/sabiut) leads this project. I ([@aaddrick](https://github.com/aaddrick)) am stepping back to focus on other things. @sabiut has been the most consistent contributor here and has final say on direction, releases, and what lands.
+
+The repo stays where it is — `aaddrick/claude-desktop-debian`, at @sabiut's request. No transfer, no new URLs: existing APT/DNF sources, issue links, and clone remotes all keep working. I still hold the signing keys and the Cloudflare Worker credentials, so publishing surfaces list both of us in [CODEOWNERS](.github/CODEOWNERS).
+
+A repository owned by a personal account has only two access levels — owner and collaborator — so a few things can't be handed over without moving the repo: settings, branch protection, Actions secrets, and security advisories. Those still land on me. Ping me and I'll press the button. Releases themselves are automatic, and the version variables are settable by any collaborator through `gh variable set`, so day-to-day work doesn't route through me.
+
+I'll still be around for questions and the occasional PR — reachable on [GitHub](https://github.com/aaddrick) or [LinkedIn](https://www.linkedin.com/in/aaddrick/).
+
+---
+
 ## Features
 
-- **Official app, extra formats**: repackages Anthropic's official Linux `.deb` into `.rpm`, AppImage, and AUR builds.
+- **Official app, extra formats**: repackages Anthropic's official Linux `.deb` into `.rpm` and AppImage builds, plus a Nix flake.
 - **MCP support**: full Model Context Protocol integration. Config lives at `~/.config/Claude/claude_desktop_config.json` (see [Configuration](#configuration)).
 - **Launcher for Linux quirks**: opt-in native Wayland (`CLAUDE_USE_WAYLAND=1`), GPU-crash auto-recovery, XRDP detection, IM-module override, and autostart-entry healing.
 - **`--doctor` diagnostics**: checks the display server, sandbox permissions, MCP config, stale locks, the KVM/Cowork stack, and official-version drift.
@@ -40,8 +52,9 @@ Anthropic serves the `.deb`. We serve everything else. Since v3.0.0 our packages
 | `.deb` (Debian/Ubuntu, amd64 + arm64) | Anthropic's official APT repo. Ours mirrors it as `claude-desktop-unofficial` (launcher + doctor added), so it can sit beside the official package. |
 | `.rpm` (Fedora/RHEL) | This project. |
 | AppImage (any distro) | This project. |
-| AUR (Arch) | This project (builds the AppImage). |
+| AUR (Arch) | Not this project. See [Arch Linux](#arch-linux). |
 | Nix flake (NixOS) | This project. |
+| Homebrew (Linux) | Community tap wrapping our AppImage. See [Homebrew](#homebrew-linux). |
 
 On top of packaging, every format we build carries:
 
@@ -49,7 +62,12 @@ On top of packaging, every format we build carries:
 - **`claude-desktop-unofficial --doctor`.** Diagnostics for the KVM/Cowork stack, official-version drift, name collisions, and config problems.
 - **Packaging fixes.** The RPM firmware compat symlink Cowork needs, and the Ubuntu 24.04+ AppArmor profile.
 
-The app itself is the official `app.asar`, shipped byte-identical except for two small Linux-gap patches: a Quick Entry focus fix for KDE (pending upstream) and an org-plugins path fix Linux is missing upstream.
+The app itself is the official `app.asar`. A patch has to justify itself against the official bytes or get deleted — most of the pre-v3.0.0 suite was deleted when Anthropic shipped official Linux builds. Four Linux-gap patches survive:
+
+- **virtiofsd resolution.** Upstream probes only `/usr/libexec/virtiofsd` and `/usr/bin/virtiofsd`, falling back to its bundled copy only when `/etc/os-release` reports Ubuntu 22.x. Arch installs virtiofsd at `/usr/lib/virtiofsd` and Debian at `/usr/lib/qemu/virtiofsd`, so Cowork reports "requires QEMU" on a complete KVM stack. Dropping the os-release gate fixes it; system paths stay preferred. Filed upstream.
+- **Tray icon selection.** Upstream's desktop-environment detector returns kde, gnome, or other, so Cinnamon — which can pair a dark panel with a light GTK colour scheme — gets the wrong glyph. Threads the launcher's `CLAUDE_TRAY_USE_DARK_ICON` into upstream's own selector without replacing its icons. Filed upstream.
+- **Quick Entry focus.** Adds `blur()` before `hide()` on the pop-up window so the main window reappears after submit, working around an Electron focus bug on KDE.
+- **Cowork bubblewrap backend.** Opt-in via `COWORK_VM_BACKEND=bwrap` for hosts without KVM/vhost-vsock. Every branch is gated on the flag, so an unflagged launch runs upstream's path unchanged.
 
 ### Using APT Repository (Debian/Ubuntu - Recommended)
 
@@ -83,19 +101,14 @@ sudo dnf install claude-desktop-unofficial
 
 Future updates will be installed automatically with your regular system updates (`sudo dnf upgrade`).
 
-### Using AUR (Arch Linux)
+### Arch Linux
 
-The [`claude-desktop-appimage`](https://aur.archlinux.org/packages/claude-desktop-appimage) package is available on the AUR and is automatically updated with each release.
+This project no longer publishes to the AUR. Our `claude-desktop-appimage` package was deleted on 2026-08-01 under deletion request [PRQ#85209](https://lists.archlinux.org/archives/list/aur-requests@lists.archlinux.org/thread/33X5H3TTGPXBEFKJFHEL5JYVGOE52IRV/) as a duplicate of `aur/claude-desktop` ([#817](https://github.com/aaddrick/claude-desktop-debian/issues/817)). On Arch, pick one:
 
-```bash
-# Using yay
-yay -S claude-desktop-appimage
+- [`aur/claude-desktop`](https://aur.archlinux.org/packages/claude-desktop), a community package of Anthropic's official `.deb`. It is not maintained by this project and does not carry our launcher or `--doctor`.
+- Our [AppImage](#using-pre-built-releases), which carries the launcher and `--doctor`.
 
-# Or using paru
-paru -S claude-desktop-appimage
-```
-
-The AUR package installs the AppImage build of Claude Desktop.
+If you still have `claude-desktop-appimage` installed, it no longer receives updates. Remove it with `sudo pacman -R claude-desktop-appimage`.
 
 ### Using Nix Flake (NixOS)
 
@@ -128,6 +141,16 @@ Or add to your NixOS configuration:
   };
 }
 ```
+
+### Homebrew (Linux)
+
+A community-maintained tap, [JVrachnis/homebrew-claude-desktop](https://github.com/JVrachnis/homebrew-claude-desktop), installs our AppImage without root or FUSE and follows our releases automatically:
+
+```bash
+brew install jvrachnis/claude-desktop/claude-desktop-unofficial
+```
+
+It is not maintained by this project; report tap problems [there](https://github.com/JVrachnis/homebrew-claude-desktop/issues). On Ubuntu 24.04 and newer, AppArmor blocks the user namespaces Chromium's sandbox needs, so this install (like the plain AppImage) runs with the sandbox off. The [APT repository](#using-apt-repository-debianubuntu---recommended) installs an AppArmor profile that keeps it on, so prefer it there. On Fedora and the Bluefin family the sandbox works.
 
 ### Using Pre-built Releases
 

@@ -45,12 +45,13 @@ CDL-ANT-0009 verification notebook (not committed — a working journal).
 | `config.sh` #649 trusted-folder guards | **delete** | `addTrustedFolder(o)` present without a `.asar` guard, but same reasoning as above: no on-disk `.asar` argv path exists on Linux. |
 | `config.sh` #400 mcpServers merge | **verify behaviorally → SKIP → in-band guard built then PARKED; recovery moved launcher-side (2026-07-04)** | The `Config file written` write anchor is intact (`write_fn=ji`, `path=e`, `cfg=A` on 1.18286.0). **CF-1 closed (2026-07-03):** #400 reproduces only in the *edit-the-file-while-running* case; the normal edit→restart flow is safe. The old `Object.assign` merge stays dead (1.18286.0's `setMcpServers` deletes entries programmatically, so it would resurrect a deleted server). **#768 (2026-07-04):** the same wipe class hit a live official install (config `epitaxyPrefs` stubbed empty). An in-band guard (`config.sh`, R1/R2/R3 restore on a lazy clone) was built and hardened, but a contrarian review demoted it: a data-loss bug identical on Windows (#59640) and macOS (#63651) is **not a Linux gap**, so wiring it bends D-002, and an asar-side write guard can't cover the corrupt-JSON / ENOENT / single-bad-entry-Zod modes. **Primary fix is launcher-side backup rotation** (`backup_user_config`), patch-zero-clean and broader; `config.sh` stays sourced-but-parked as the ready-to-arm fallback. The sibling `local-stores.sh` was deleted (its does-not-JSON-parse rule missed the throwing `WBn.parse` loader that produces spaces.json's real wipe). Full writeup: [`config-wipe-guard.md`](config-wipe-guard.md). |
 | `quick-window.sh` KDE blur/focus | **verify** (keep-pending repro) | Pristine 1.18286.0 quick var `ms`: the `\|\|hide()` anchor is present with no `blur()` — the Electron-on-KDE stale-`isFocused()` signal is structurally intact (var was `Ns` on 1.17377.2; anchor survived the bump). The bug lives in Electron, not app bytes, so bytes cannot prove it still reproduces. Stays in `active_patches`. **QW-1 partial (2026-07-03):** the happy-path submit→raise-main→new-chat flow works on both niri (unpatched — the patch is KDE-gated) and the KDE host (patched); the KDE stale-focus raise edge (does the popup reliably reappear when the main window is hidden / visible-but-unfocused) still wants a dedicated run before dropping. |
-| `org-plugins.sh` | **survivor** | Byte-confirmed on pristine 1.18286.0: the path switch has `darwin`/`win32` cases then `default:return null` — **no linux case** (count 0), so MDM org plugins are dead on Linux upstream. Keeping preserves our `/etc/claude/org-plugins` behavior; keep-cost ~0 (self-defusing anchor); file upstream. (An earlier audit against a *patched* build tree false-positived a "native linux case" by matching our own injection — always audit the pristine `.deb`.) |
+| `org-plugins.sh` | **survivor → retired (18.35363.2, #1002)** | Upstream shipped its own `case"linux":return"/etc/claude-desktop/org-plugins"` in 18.35363.2, so the patch became a no-op and the retirement tripwire failed that tag build; the patch is deleted and the Linux path is now upstream's `/etc/claude-desktop/org-plugins`. Original verdict: byte-confirmed on pristine 1.18286.0: the path switch has `darwin`/`win32` cases then `default:return null` — **no linux case** (count 0), so MDM org plugins are dead on Linux upstream. Keeping preserves our `/etc/claude/org-plugins` behavior; keep-cost ~0 (self-defusing anchor); file upstream. (An earlier audit against a *patched* build tree false-positived a "native linux case" by matching our own injection — always audit the pristine `.deb`.) |
 | `cowork.sh` reroute + `cowork-vm-service.js` | **park** (3.1 track) | Official Cowork is coworkd (Go) + QEMU/KVM over a `SO_PEERCRED` Unix socket. A bwrap fallback now means impersonating that protocol — off the 3.0.0 critical path. 3.0.0 ships KVM-only with doctor guidance. |
 
-Patch-zero score: 11 delete (applied), 2 survivors active
-(`patch_quick_window`, `patch_org_plugins_path`), 1 behavioral check,
-1 parked subsystem. The #768 config-wipe recovery is launcher-side
+Patch-zero score: 11 delete (applied), 1 survivor active
+(`patch_quick_window`), 1 survivor since retired
+(`patch_org_plugins_path`, fixed upstream in 18.35363.2), 1 behavioral
+check, 1 parked subsystem. The #768 config-wipe recovery is launcher-side
 (`backup_user_config`), not an asar patch — `config.sh` stays parked
 (hardened, unwired), so the shipped `app.asar` is unaffected by it.
 
@@ -62,7 +63,8 @@ accreted Electron-runtime fixes and the remote UA gate are unverifiable from
 bytes), and **both cleared their live checks (FF-1 / WCO-1); the deletions
 are confirmed.** `quick-window.sh` moved survivor-candidate → verify (happy
 path confirmed, one KDE stale-focus edge open, QW-1) and stays active;
-`org-plugins.sh` firmed survivor-candidate → survivor. These annotate
+`org-plugins.sh` firmed survivor-candidate → survivor (since retired:
+upstream shipped its own linux case in 18.35363.2). These annotate
 residual risk; they do not un-delete shipped code.
 
 ## Install-layout facts the rebase depends on
@@ -122,11 +124,19 @@ residual risk; they do not un-delete shipped code.
   `usr/share/icons/hicolor/{16x16,32x32,48x48,128x128,256x256}/apps/claude-desktop.png`
   — `scripts/staging/icons.sh` (wrestool from the Windows exe) is replaced
   by a straight copy.
-- **`productName` is `Claude`** (`app.asar` `package.json`), so the
-  `WM_CLASS='Claude'` invariant and `~/.config/Claude` survive the rebase.
-  Note: the official `.desktop` sets `StartupWMClass=claude-desktop`, which
-  mismatches the productName-derived WM class — check at runtime; likely an
-  upstream bug worth filing. Our packaging keeps `StartupWMClass=Claude`.
+- **`productName` is `Claude`** (`app.asar` `package.json`), so
+  `~/.config/Claude` (Electron's userData path) survives the rebase.
+  **Correction (#779, settled 2026-07-12):** the runtime WM class is NOT
+  productName-derived — Chromium derives the X11 `WM_CLASS` / Wayland
+  `app_id` from `package.json` `desktopName` minus its `.desktop` suffix,
+  so the official `StartupWMClass=claude-desktop` was never a bug; our
+  `StartupWMClass=Claude` was the mismatch (duplicate/generic taskbar
+  icon on GNOME and KDE). Upstream then renamed the field
+  (`claude-desktop.desktop` → `com.anthropic.Claude.desktop` across
+  1.18286.0 → 1.19367.0), which is why no hardcoded value survives
+  upstream renames; `WM_CLASS` is now derived from `desktopName` at
+  build time (`_derive_wm_class` in `scripts/patches/app-asar.sh`),
+  verified live on GNOME and KDE against both releases.
 - **glibc floors** (objdump): main Electron ELF **2.25**; `virtiofsd` and
   `chrome-native-host` **2.34** (matches `libc6 (>= 2.34)` in Depends);
   coworkd static (Go). Core app is more portable than the Depends line
@@ -181,6 +191,12 @@ residual risk; they do not un-delete shipped code.
   and points at a bridged layout. deb needs nothing (the official
   Recommends `ovmf` matches the probe); AppImage stays
   doctor-messaging; the Nix FHS bind rides the @typedrat derivation.
+  **Follow-up (#884):** the client derives the VARS template with
+  `code.replace("OVMF_CODE","OVMF_VARS")`, so the `OVMF_CODE_4M.fd`
+  link pointed it at `OVMF_VARS_4M.fd`, which EL 9/10 never ship
+  (their `/usr/share/OVMF/` has only `OVMF_VARS.fd`). `%post` now
+  links CODE/VARS pairs under the un-suffixed names, drops our legacy
+  `_4M` link on upgrade, and `--doctor` warns on a missing VARS file.
 - Runtime switch passthrough — confirmed on niri forced to native Wayland
   (`--ozone-platform=wayland`, `--enable-wayland-ime`, `WaylandWindowDecorations`
   all take; clean repaint through fullscreen⇄tile, no GPU fallback).
@@ -198,7 +214,7 @@ residual risk; they do not un-delete shipped code.
 - Live arm64 rootfs availability check (needs the manifest sha from a
   running install).
 - Cowork socket protocol capture on a KVM host (feeds the 3.1
-  `cowork-bwrapd` scoping; owner @RayCharlizard).
+  `cowork-bwrapd` scoping).
 
 ### No-hardware follow-ons (separate PRs; tracked in `.tmp/plans/official-deb-rebase-tracking.md`)
 

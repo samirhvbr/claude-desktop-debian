@@ -6,6 +6,8 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BATS_TEST_FILENAME}")" && pwd)"
 
+load 'test_helper'
+
 setup() {
 	TEST_TMP=$(mktemp -d)
 	export TEST_TMP
@@ -19,11 +21,34 @@ setup() {
 	unset DISPLAY
 	unset WAYLAND_DISPLAY
 	unset XDG_SESSION_TYPE
+	unset XDG_CURRENT_DESKTOP
 	unset CLAUDE_USE_WAYLAND
 	unset GTK_IM_MODULE
 	unset CLAUDE_GTK_IM_MODULE
 	unset CLAUDE_PASSWORD_STORE
+	unset CLAUDE_TRAY_USE_DARK_ICON
+	unset CLAUDE_DISABLE_GPU
+	unset CLAUDE_FORCE_SANDBOX
+	# Retired 2.x knobs that _check_legacy_env still warns about.
+	unset CLAUDE_TITLEBAR_STYLE
+	unset CLAUDE_MENU_BAR
+	unset CLAUDE_KEEP_AWAKE
+	unset CLAUDE_QUIT_ON_CLOSE
 	unset _DOCTOR_SECRET_BACKEND
+	unset _DOCTOR_USERNS_PATH
+	unset _DOCTOR_DEB_ELECTRON
+	unset _DOCTOR_AA_PROFILE
+	unset _DOCTOR_AA_LOADED
+	unset _DOCTOR_BWRAP
+	unset _DOCTOR_TPM_DEV
+	# Keep the host's installed deb/rpm entry out of the desktop check.
+	export _DOCTOR_DESKTOP_FILE="$TEST_TMP/no-desktop-file"
+	unset XDG_DATA_DIRS
+	# Keep the host's /etc org-plugins directories out of the check.
+	export _DOCTOR_ORG_PLUGINS_OLD="$TEST_TMP/etc/claude/org-plugins"
+	export _DOCTOR_ORG_PLUGINS_NEW="$TEST_TMP/etc/claude-desktop/org-plugins"
+	# Keep the host's /usr/libexec/qemu-kvm (EL) out of the QEMU check.
+	export _DOCTOR_QEMU_KVM="$TEST_TMP/no-qemu-kvm"
 
 	# shellcheck source=scripts/doctor.sh
 	source "$SCRIPT_DIR/../scripts/doctor.sh"
@@ -38,6 +63,7 @@ setup() {
 }
 
 teardown() {
+	_kill_stand_ins
 	if [[ -n "$TEST_TMP" && -d "$TEST_TMP" ]]; then
 		rm -rf "$TEST_TMP"
 	fi
@@ -111,6 +137,14 @@ _skip_gtk_query() {
 	[[ $output == *'CLAUDE_USE_WAYLAND=1'* ]]
 }
 
+@test "_doctor_check_im_modules: XWayland note's tip does not claim native Wayland loses hotkeys" {
+	XDG_SESSION_TYPE='wayland'
+	unset CLAUDE_USE_WAYLAND
+	run _doctor_check_im_modules debian
+	[[ $output == *'global hotkey via portal on GNOME/KDE'* ]]
+	[[ $output != *'loses global hotkeys'* ]]
+}
+
 @test "_doctor_check_im_modules: no XWayland note when CLAUDE_USE_WAYLAND=1" {
 	XDG_SESSION_TYPE='wayland'
 	CLAUDE_USE_WAYLAND='1'
@@ -170,6 +204,80 @@ _skip_gtk_query() {
 	GTK_IM_MODULE='ibus'
 	run _doctor_check_im_modules unknown
 	[[ $output != *'[WARN]'* ]]
+}
+
+# =============================================================================
+# _doctor_check_display_server
+# =============================================================================
+
+@test "_doctor_check_display_server: Wayland — PASS + desktop + XWayland default mode" {
+	WAYLAND_DISPLAY='wayland-0'
+	XDG_CURRENT_DESKTOP='GNOME'
+	# CLAUDE_USE_WAYLAND unset → default XWayland mode
+	run _doctor_check_display_server
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'Display server: Wayland'* ]]
+	[[ $output == *'Desktop: GNOME'* ]]
+	[[ $output == *'XWayland'* ]]
+}
+
+@test "_doctor_check_display_server: native-Wayland tip names the portal, not a hotkey loss" {
+	# Since #690 native Wayland keeps the global hotkey on GNOME/KDE via
+	# the GlobalShortcuts portal; the old tip said it "disables global
+	# hotkeys", steering GNOME users away from the fix (#862).
+	WAYLAND_DISPLAY='wayland-0'
+	XDG_CURRENT_DESKTOP='GNOME'
+	run _doctor_check_display_server
+	[[ $output == *'GlobalShortcuts portal on GNOME/KDE'* ]]
+	[[ $output == *'lost on wlroots'* ]]
+	[[ $output != *'disables global hotkeys'* ]]
+	[[ $output != *'for global hotkey support'* ]]
+}
+
+@test "_doctor_check_display_server: Wayland + CLAUDE_USE_WAYLAND=1 — native mode" {
+	WAYLAND_DISPLAY='wayland-0'
+	CLAUDE_USE_WAYLAND='1'
+	run _doctor_check_display_server
+	[[ $output == *'native Wayland'* ]]
+	[[ $output != *'XWayland'* ]]
+}
+
+@test "_doctor_check_display_server: Wayland + CLAUDE_USE_WAYLAND=0 — XWayland mode" {
+	# Set-but-not-1 must not read as "native": the tri-state's
+	# force-XWayland value takes the same branch as unset.
+	WAYLAND_DISPLAY='wayland-0'
+	CLAUDE_USE_WAYLAND='0'
+	run _doctor_check_display_server
+	[[ $output == *'Mode: X11 via XWayland'* ]]
+	[[ $output != *'Mode: native Wayland'* ]]
+}
+
+@test "_doctor_check_display_server: X11 — PASS" {
+	DISPLAY=':0'
+	# WAYLAND_DISPLAY unset (setup clears it)
+	run _doctor_check_display_server
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'Display server: X11'* ]]
+}
+
+@test "_doctor_check_display_server: Wayland wins when both set" {
+	WAYLAND_DISPLAY='wayland-0'
+	DISPLAY=':0'
+	run _doctor_check_display_server
+	[[ $output == *'Display server: Wayland'* ]]
+	[[ $output != *'Display server: X11'* ]]
+}
+
+@test "_doctor_check_display_server: neither set — FAIL bumps _doctor_failures" {
+	# setup() already unsets DISPLAY and WAYLAND_DISPLAY. Called
+	# DIRECTLY (not via `run`, which subshells away the counter
+	# mutation) so the _doctor_failures increment — the only thing
+	# from this check feeding doctor's exit status — is assertable.
+	_doctor_failures=0
+	_doctor_check_display_server > "$TEST_TMP/out"
+	[[ $_doctor_failures -eq 1 ]]
+	grep -q '\[FAIL\]' "$TEST_TMP/out"
+	grep -q 'No display server detected' "$TEST_TMP/out"
 }
 
 # =============================================================================
@@ -237,18 +345,36 @@ _skip_gtk_query() {
 # =============================================================================
 
 # Install a coredumpctl shim. $1 is the coredumpctl-list-style
-# multi-line output to emit (header + entry rows). The shim ignores
-# its arguments — tests don't exercise the filter syntax.
+# multi-line output to emit (header + entry rows). The shim records
+# its argv in $TEST_TMP/coredumpctl.args so a test can pin the COMM
+# match word: a bare non-path match is a COMM filter, and matching
+# the wrong name silences the probe entirely (#861).
 _install_coredumpctl_shim() {
 	mkdir -p "$TEST_TMP/bin"
 	cat > "$TEST_TMP/bin/coredumpctl" <<SHIM
 #!/usr/bin/env bash
+printf '%s\\n' "\$@" > "$TEST_TMP/coredumpctl.args"
 cat <<'OUT'
 $1
 OUT
 SHIM
 	chmod +x "$TEST_TMP/bin/coredumpctl"
 	export PATH="$TEST_TMP/bin:$PATH"
+}
+
+@test "_doctor_check_recent_crashes: matches COMM claude-desktop, not electron" {
+	# The official ELF shipped since v3.0.0 is named claude-desktop, so
+	# that is the comm systemd-coredump records. `list electron` (the
+	# 2.x binary name) matched nothing on any 3.x install.
+	_install_coredumpctl_shim 'TIME PID UID GID SIG COREFILE EXE SIZE'
+	run _doctor_check_recent_crashes \
+		'/usr/lib/claude-desktop-unofficial/claude-desktop'
+	[[ $status -eq 0 ]]
+	local -a argv
+	mapfile -t argv < "$TEST_TMP/coredumpctl.args"
+	[[ ${argv[0]} == 'list' ]]
+	[[ ${argv[1]} == 'claude-desktop' ]]
+	[[ ${argv[*]} != *electron* ]]
 }
 
 @test "_doctor_check_recent_crashes: no coredumpctl on PATH — silent" {
@@ -278,7 +404,7 @@ Wed 2026-05-06 08:00:21 EDT 130375 1000 1000 SIGTRAP present /usr/lib/claude-des
 	run _doctor_check_recent_crashes \
 		'/usr/lib/claude-desktop-unofficial/claude-desktop'
 	[[ $status -eq 0 ]]
-	[[ $output == *'Recent Electron crashes: 1'* ]]
+	[[ $output == *'Recent Claude Desktop crashes: 1'* ]]
 	[[ $output != *'[WARN]'* ]]
 }
 
@@ -291,25 +417,26 @@ Sun 2026-05-03 14:34:10 EDT 567221 1000 1000 SIGTRAP present /usr/lib/claude-des
 		'/usr/lib/claude-desktop-unofficial/claude-desktop'
 	[[ $status -eq 0 ]]
 	[[ $output == *'[WARN]'* ]]
-	[[ $output == *'Recent Electron crashes: 3'* ]]
+	[[ $output == *'Recent Claude Desktop crashes: 3'* ]]
 	[[ $output == *'CLAUDE_DISABLE_GPU=1'* ]]
 	[[ $output == *'/issues/583'* ]]
 }
 
 @test "_doctor_check_recent_crashes: path mismatch falls back with footnote" {
-	# Three crashes from a DIFFERENT electron binary (e.g., Slack).
-	# Caller passes claude-desktop's electron path, which doesn't
-	# match — helper falls back to total count and adds the footnote
-	# so the user knows the count may be cross-app.
+	# Three crashes from a DIFFERENT claude-desktop binary: Anthropic's
+	# official package installed side by side shares the comm. Caller
+	# passes our path, which doesn't match — helper falls back to the
+	# total count and adds the footnote so the user knows the count
+	# may belong to the other install.
 	_install_coredumpctl_shim 'TIME PID UID GID SIG COREFILE EXE SIZE
-Wed 2026-05-06 09:00:00 EDT 200001 1000 1000 SIGSEGV present /usr/lib/slack/electron 30M
-Wed 2026-05-05 09:00:00 EDT 200002 1000 1000 SIGSEGV present /usr/lib/slack/electron 30M
-Wed 2026-05-04 09:00:00 EDT 200003 1000 1000 SIGSEGV present /usr/lib/slack/electron 30M'
+Wed 2026-05-06 09:00:00 EDT 200001 1000 1000 SIGSEGV present /usr/lib/claude-desktop/claude-desktop 30M
+Wed 2026-05-05 09:00:00 EDT 200002 1000 1000 SIGSEGV present /usr/lib/claude-desktop/claude-desktop 30M
+Wed 2026-05-04 09:00:00 EDT 200003 1000 1000 SIGSEGV present /usr/lib/claude-desktop/claude-desktop 30M'
 	run _doctor_check_recent_crashes \
 		'/usr/lib/claude-desktop-unofficial/claude-desktop'
 	[[ $status -eq 0 ]]
 	[[ $output == *'[WARN]'* ]]
-	[[ $output == *'may be from other Electron apps'* ]]
+	[[ $output == *'may be from another Claude Desktop install'* ]]
 }
 
 @test "_doctor_check_recent_crashes: empty electron_path falls back" {
@@ -319,8 +446,8 @@ Wed 2026-05-06 08:00:21 EDT 130375 1000 1000 SIGTRAP present /usr/lib/claude-des
 	# emits the info line based on the unfiltered total.
 	run _doctor_check_recent_crashes ''
 	[[ $status -eq 0 ]]
-	[[ $output == *'Recent Electron crashes: 1'* ]]
-	[[ $output == *'may be from other Electron apps'* ]]
+	[[ $output == *'Recent Claude Desktop crashes: 1'* ]]
+	[[ $output == *'may be from another Claude Desktop install'* ]]
 }
 
 # =============================================================================
@@ -455,6 +582,172 @@ SHIM
 	[[ $output != *'[PASS]'* ]]
 	[[ $output != *'[FAIL]'* ]]
 	[[ $output != *'[WARN]'* ]]
+}
+
+# =============================================================================
+# _doctor_check_tray_icon (#604)
+#
+# Informational only — no PASS/FAIL. The auto-detect verdict comes from
+# the launcher's own setup_tray_icon_env (predicate parity); detection
+# itself is pinned in launcher-common.bats, so these tests pin the
+# reporting: preset wins, the helper's export is surfaced, and the
+# standalone-source case (no launcher-common.sh) stays silent.
+# =============================================================================
+
+@test "_doctor_check_tray_icon: preset reports the forced value (no PASS/FAIL)" {
+	CLAUDE_TRAY_USE_DARK_ICON=0
+	run _doctor_check_tray_icon
+	[[ $status -eq 0 ]]
+	[[ $output == *'CLAUDE_TRAY_USE_DARK_ICON=0 (preset'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'[FAIL]'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_tray_icon: non-0/1 preset draws a WARN" {
+	CLAUDE_TRAY_USE_DARK_ICON=true
+	run _doctor_check_tray_icon
+	[[ $status -eq 0 ]]
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'not 0/1'* ]]
+}
+
+@test "_doctor_check_tray_icon: silent when launcher-common is not in scope" {
+	# Standalone doctor.sh source: setup_tray_icon_env is undefined.
+	run _doctor_check_tray_icon
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_tray_icon: reports Cinnamon auto-detect verdict" {
+	setup_tray_icon_env() { export CLAUDE_TRAY_USE_DARK_ICON=1; }
+	run _doctor_check_tray_icon
+	[[ $status -eq 0 ]]
+	[[ $output == *'Cinnamon dark panel auto-detected'* ]]
+	[[ $output == *'TrayIconLinux-Dark.png'* ]]
+}
+
+@test "_doctor_check_tray_icon: reports upstream selection when auto-detect is a no-op" {
+	setup_tray_icon_env() { :; }
+	run _doctor_check_tray_icon
+	[[ $status -eq 0 ]]
+	[[ $output == *'upstream selection (no override)'* ]]
+}
+
+# =============================================================================
+# _doctor_check_device_key (#913)
+#
+# The official build keeps its device key in the TPM when the user can
+# open /dev/tpmrm0 and registers keyless otherwise. Informational only
+# — no PASS/FAIL. _DOCTOR_TPM_DEV points the check at a stand-in file.
+# =============================================================================
+
+@test "_doctor_check_device_key: no TPM device reports keyless without advice" {
+	export _DOCTOR_TPM_DEV="$TEST_TMP/no-tpmrm0"
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *"no TPM at $TEST_TMP/no-tpmrm0"* ]]
+	[[ $output == *'keyless device'* ]]
+	[[ $output != *'usermod'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'[FAIL]'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_device_key: unopenable TPM names the group, reboot and sign-in" {
+	[[ $EUID -ne 0 ]] || skip 'root can open any file'
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	chmod 000 "$_DOCTOR_TPM_DEV"
+	stat() { printf 'tss\n'; }
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'cannot open it'* ]]
+	[[ $output == *'sudo usermod -aG tss $USER'* ]]
+	[[ $output == *'reboot'* ]]
+	[[ $output == *'sign in to Claude again'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'[FAIL]'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_device_key: read-only TPM access still counts as unopenable" {
+	[[ $EUID -ne 0 ]] || skip 'root can open any file'
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	chmod 400 "$_DOCTOR_TPM_DEV"
+	stat() { printf 'tss\n'; }
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'cannot open it'* ]]
+	[[ $output == *'usermod -aG tss'* ]]
+}
+
+@test "_doctor_check_device_key: never suggests joining the root group" {
+	[[ $EUID -ne 0 ]] || skip 'root can open any file'
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	chmod 000 "$_DOCTOR_TPM_DEV"
+	stat() { printf 'root\n'; }
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'cannot open it'* ]]
+	[[ $output != *'usermod'* ]]
+}
+
+@test "_doctor_check_device_key: an unresolved group (UNKNOWN) gets no advice" {
+	[[ $EUID -ne 0 ]] || skip 'root can open any file'
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	chmod 000 "$_DOCTOR_TPM_DEV"
+	stat() { printf 'UNKNOWN\n'; }
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'cannot open it'* ]]
+	[[ $output != *'usermod'* ]]
+}
+
+@test "_doctor_check_device_key: a failing stat gets no advice" {
+	[[ $EUID -ne 0 ]] || skip 'root can open any file'
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	chmod 000 "$_DOCTOR_TPM_DEV"
+	stat() { return 1; }
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'cannot open it'* ]]
+	[[ $output != *'usermod'* ]]
+}
+
+@test "_doctor_check_device_key: accessible TPM without a key points at the next sign-in" {
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'is accessible'* ]]
+	[[ $output == *'next fresh sign-in'* ]]
+	[[ $output != *'usermod'* ]]
+	[[ $output != *'key present'* ]]
+}
+
+@test "_doctor_check_device_key: accessible TPM with a .tpm2 key reports it present" {
+	export _DOCTOR_TPM_DEV="$TEST_TMP/tpmrm0"
+	touch "$_DOCTOR_TPM_DEV"
+	mkdir -p "$XDG_CONFIG_HOME/Claude/device-keys"
+	touch "$XDG_CONFIG_HOME/Claude/device-keys/abc123.tpm2"
+	run _doctor_check_device_key "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'TPM-backed key present'* ]]
+	[[ $output != *'next fresh sign-in'* ]]
+	[[ $output != *'[PASS]'* ]]
+}
+
+@test "run_doctor: passes the config dir to _doctor_check_device_key" {
+	# Structural pin: run_doctor runs every host check, so it is not
+	# exercised end to end here. Without the argument the key lookup
+	# globs /device-keys and never finds the user's key.
+	run declare -f run_doctor
+	[[ $output == *'_doctor_check_device_key "$config_dir"'* ]]
 }
 
 # =============================================================================
@@ -608,6 +901,168 @@ SHIM
 }
 
 # =============================================================================
+# _doctor_check_singleton_lock
+# =============================================================================
+
+@test "_doctor_check_singleton_lock: no lock file present — PASS" {
+	# XDG_CONFIG_HOME/Claude exists but has no SingletonLock.
+	mkdir -p "$XDG_CONFIG_HOME/Claude"
+	run _doctor_check_singleton_lock "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'no lock file'* ]]
+}
+
+# Pull the real launcher-common.sh into this test shell.
+#
+# The lock check delegates to _pid_is_claude_desktop, which lives in
+# launcher-common.sh beside the other /proc/PID/exe readers. At runtime
+# it is always in scope (launcher-common.sh sources doctor.sh), but
+# this file sources doctor.sh standalone, so the SingletonLock tests
+# source the real launcher-common.sh instead: a local stub would only
+# mirror the prod call, and a `declare -F` fallback in doctor.sh would
+# make these tests decoration.
+_source_launcher_common() {
+	# shellcheck source=scripts/launcher-common.sh
+	source "$SCRIPT_DIR/../scripts/launcher-common.sh"
+}
+
+@test "_doctor_check_singleton_lock: symlink to a live Claude Desktop PID — PASS" {
+	mkdir -p "$XDG_CONFIG_HOME/Claude"
+	_source_launcher_common
+	_spawn_claude_desktop_stand_in
+	ln -s "myhost-$claude_pid" "$XDG_CONFIG_HOME/Claude/SingletonLock"
+	run _doctor_check_singleton_lock "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'running process'* ]]
+}
+
+@test "_doctor_check_singleton_lock: symlink to a live PID that is not Claude Desktop — WARN, not PASS" {
+	# #784: kill -0 alone false-PASSes a stale lock whose PID has
+	# since been recycled by any other process of the same user.
+	mkdir -p "$XDG_CONFIG_HOME/Claude"
+	_source_launcher_common
+	_spawn_plain_sleep
+	ln -s "myhost-$plain_pid" "$XDG_CONFIG_HOME/Claude/SingletonLock"
+	# Precondition: the PID really is signalable, so this test can
+	# only pass via the executable check.
+	kill -0 "$plain_pid"
+	run _doctor_check_singleton_lock "$XDG_CONFIG_HOME/Claude"
+	[[ $status -eq 0 ]]
+	[[ $output == *'[WARN]'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output == *'stale lock'* ]]
+	[[ $output == *"PID $plain_pid is not a Claude Desktop process"* ]]
+	[[ $output == *"Fix: rm '$XDG_CONFIG_HOME/Claude/SingletonLock'"* ]]
+}
+
+@test "_doctor_check_singleton_lock: symlink to a dead PID — WARN, not PASS" {
+	mkdir -p "$XDG_CONFIG_HOME/Claude"
+	# Spawn a process, capture its PID, wait for it to exit: that PID
+	# is now provably dead (avoids a magic-number guess).
+	bash -c 'exit 0' &
+	local dead_pid=$!
+	wait "$dead_pid" 2>/dev/null || true
+	ln -s "myhost-$dead_pid" "$XDG_CONFIG_HOME/Claude/SingletonLock"
+	run _doctor_check_singleton_lock "$XDG_CONFIG_HOME/Claude"
+	[[ $output == *'[WARN]'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output == *'stale lock'* ]]
+}
+
+@test "_doctor_check_singleton_lock: regular file (not a symlink) — WARN, not a false PASS" {
+	# Regression guard: an unclean update can leave a plain regular
+	# file at SingletonLock. It still wedges the single-instance lock,
+	# so it must not report '[PASS] no lock file'.
+	mkdir -p "$XDG_CONFIG_HOME/Claude"
+	printf '' > "$XDG_CONFIG_HOME/Claude/SingletonLock"
+	run _doctor_check_singleton_lock "$XDG_CONFIG_HOME/Claude"
+	[[ $output == *'[WARN]'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'no lock file'* ]]
+	[[ $output == *'not a symlink'* ]]
+}
+
+# =============================================================================
+# _doctor_check_cowork_daemon: orphaned fallback daemon (#882)
+#
+# Detection is the reaper's own _cowork_fallback_daemon_pids, so these
+# source the real launcher-common.sh (see _source_launcher_common) and
+# use real stand-ins with pgrep scoped to them. The UI is a real process
+# too: stubbing the live-UI predicate hid #907, where the official
+# app's main (no --class) counted as the daemon's parent. Scoping keeps
+# a Claude Desktop running on the host out of every case.
+# =============================================================================
+
+@test "_doctor_check_cowork_daemon: silent when launcher-common is not in scope" {
+	run _doctor_check_cowork_daemon
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_cowork_daemon: orphaned daemons warn with their PIDs space-separated" {
+	_source_launcher_common
+	_spawn_cowork_daemon_stand_in
+	_spawn_cowork_daemon_stand_in
+	_scope_pgrep_to_stand_ins
+	run _doctor_check_cowork_daemon
+	[[ $output == *'[WARN]'*'Cowork bwrap daemon: orphaned'* ]]
+	# Either order: pgrep lists by PID, which only matches spawn order
+	# until PIDs wrap.
+	local a="${cowork_pids[0]}" b="${cowork_pids[1]}"
+	[[ $output == *"(PIDs: $a $b)"* || $output == *"(PIDs: $b $a)"* ]]
+}
+
+@test "_doctor_check_cowork_daemon: daemon with our live UI passes" {
+	_source_launcher_common
+	_spawn_claude_main_stand_in "--class=$WM_CLASS"
+	_spawn_cowork_daemon_stand_in
+	_scope_pgrep_to_stand_ins
+	run _doctor_check_cowork_daemon
+	[[ $output == *'[PASS]'*'Cowork bwrap daemon: running (parent alive)'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_cowork_daemon: the official app is not the daemon's parent (#907)" {
+	# Its main has no --class and it never spawns the fallback daemon.
+	# It still holds the reapers off, so the advice is to quit it.
+	_source_launcher_common
+	_spawn_claude_main_stand_in
+	_spawn_cowork_daemon_stand_in
+	_scope_pgrep_to_stand_ins
+	run _doctor_check_cowork_daemon
+	[[ $output == *'[WARN]'*"Cowork bwrap daemon: orphaned (PIDs: $cowork_pid)"* ]]
+	[[ $output == *'Fix: Quit the official Claude Desktop'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'Restart Claude Desktop'* ]]
+}
+
+@test "_doctor_check_cowork_daemon: a stopped UI of ours is not a parent (#907)" {
+	_source_launcher_common
+	_spawn_claude_main_stand_in "--class=$WM_CLASS"
+	kill -STOP "$stand_in_pid"
+	_spawn_cowork_daemon_stand_in
+	_scope_pgrep_to_stand_ins
+	run _doctor_check_cowork_daemon
+	kill -CONT "$stand_in_pid"
+	[[ $output == *'[WARN]'*'Cowork bwrap daemon: orphaned'* ]]
+	[[ $output == *'Fix: Restart Claude Desktop'* ]]
+	[[ $output != *'[PASS]'* ]]
+}
+
+@test "_doctor_check_cowork_daemon: a process naming the script is not reported (#882)" {
+	# The doctor must report what the reaper would kill, and the reaper
+	# spares this: no orphan WARN pointing users at a phantom daemon.
+	_source_launcher_common
+	_spawn_cowork_bystander_stand_in editor
+	_scope_pgrep_to_stand_ins
+	run _doctor_check_cowork_daemon
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+# =============================================================================
 # _doctor_check_pkg_version: package-manager ownership (#711)
 # =============================================================================
 
@@ -644,7 +1099,8 @@ _hide_pkg_tools() {
 
 @test "_doctor_check_pkg_version: dpkg-only host reports dpkg version" {
 	_hide_pkg_tools rpm
-	dpkg-query() { printf '1.11847.5'; }
+	# -f='${db:Status-Status} ${Version}': status prefix first.
+	dpkg-query() { printf 'installed 1.11847.5'; }
 
 	run _doctor_check_pkg_version ''
 	[[ $status -eq 0 ]]
@@ -661,13 +1117,27 @@ _hide_pkg_tools() {
 		printf 'file %s is not owned by any package\n' "$4"
 		return 1
 	}
-	dpkg-query() { printf '1.11847.5'; }
+	dpkg-query() { printf 'installed 1.11847.5'; }
 
 	run _doctor_check_pkg_version ''
 	[[ $status -eq 0 ]]
 	[[ $output == *'[PASS]'* ]]
 	[[ $output == *'Installed version: 1.11847.5'* ]]
 	[[ $output != *'not owned'* ]]
+}
+
+@test "_doctor_check_pkg_version: removed-but-not-purged dpkg record (rc state) warns, not PASS (#711 follow-up)" {
+	# apt remove without --purge leaves a config-files (rc) record;
+	# dpkg-query still answers a version for it. Must not PASS.
+	_hide_pkg_tools rpm
+	dpkg-query() { printf 'config-files 1.5354.0'; }
+
+	run _doctor_check_pkg_version ''
+	[[ $status -eq 0 ]]
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'AppImage'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'1.5354.0'* ]]
 }
 
 @test "_doctor_check_pkg_version: neither manager owns the install — warn (AppImage/Nix)" {
@@ -687,6 +1157,73 @@ _hide_pkg_tools() {
 	run _doctor_check_pkg_version ''
 	[[ $status -eq 0 ]]
 	[[ -z $output ]]
+}
+
+# Lay out the AppDir shape appimage.sh builds: the bundled desktop
+# entry at the root, the Electron binary under usr/lib/claude-desktop.
+# $1 = desktop entry body. Prints the electron path AppRun would pass.
+_make_appdir() {
+	local appdir="$BATS_TEST_TMPDIR/AppDir"
+	mkdir -p "$appdir/usr/lib/claude-desktop"
+	: > "$appdir/usr/lib/claude-desktop/claude-desktop"
+	printf '%s\n' "$1" > "$appdir/com.anthropic.Claude.desktop"
+	printf '%s\n' "$appdir/usr/lib/claude-desktop/claude-desktop"
+}
+
+@test "_doctor_check_pkg_version: AppImage reports its own version, not the host's deb" {
+	# The host has an old deb installed; an AppImage run used to
+	# report it as a [PASS] and feed it to the drift check.
+	rpm() { return 1; }
+	dpkg-query() { printf 'installed 1.52386.3-3.2.4'; }
+	local app
+	app=$(_make_appdir $'[Desktop Entry]\nName=Claude\nX-AppImage-Version=2.19675.1-3.3.5')
+
+	run _doctor_check_pkg_version "$app" appimage
+	[[ $status -eq 0 ]]
+	[[ $output == *'[PASS] Installed version: 2.19675.1-3.3.5 (AppImage)'* ]]
+	[[ $output != *'1.52386.3'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_pkg_version: AppImage records its version for the drift check" {
+	# Asserted in-shell, not via `run`: the subshell would discard the
+	# _installed_pkg_version assignment the drift check reads.
+	dpkg-query() { printf 'installed 1.52386.3-3.2.4'; }
+	local app _installed_pkg_version=''
+	app=$(_make_appdir $'[Desktop Entry]\nX-AppImage-Version=2.19675.1-3.3.5')
+
+	_doctor_check_pkg_version "$app" appimage > /dev/null
+	[[ $_installed_pkg_version == '2.19675.1-3.3.5' ]]
+
+	_stub_curl_packages '2.19675.1'
+	run _check_official_drift
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'in sync'* ]]
+}
+
+@test "run_doctor: passes the package type to _doctor_check_pkg_version" {
+	# Structural pin: run_doctor runs every host check, so it is not
+	# exercised end to end here. Without the second argument the
+	# AppImage branch above is unreachable and the host's deb comes
+	# back (the helper defaults to 'deb').
+	run declare -f run_doctor
+	[[ $output == *'_doctor_check_pkg_version "$electron_path" "$package_type"'* ]]
+}
+
+@test "_doctor_check_pkg_version: AppImage without a stamped version is info, never the host's deb" {
+	dpkg-query() { printf 'installed 1.52386.3-3.2.4'; }
+	local app _installed_pkg_version=''
+	app=$(_make_appdir $'[Desktop Entry]\nName=Claude')
+
+	_doctor_check_pkg_version "$app" appimage > /dev/null
+	[[ -z $_installed_pkg_version ]]
+
+	run _doctor_check_pkg_version "$app" appimage
+	[[ $status -eq 0 ]]
+	[[ $output == *'Installed version: unknown'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'[WARN]'* ]]
+	[[ $output != *'1.52386.3'* ]]
 }
 
 # =============================================================================
@@ -720,6 +1257,103 @@ _hide_pkg_tools() {
 	[[ $output == *'[WARN]'* ]]
 	[[ $output == *'CLAUDE_QUIT_ON_CLOSE'* ]]
 	[[ $output == *'System Tray'* ]]
+}
+
+# =============================================================================
+# _doctor_check_legacy_org_plugins: plugins left in the directory the
+# retired org-plugins patch read (#1002)
+# =============================================================================
+
+@test "_doctor_check_legacy_org_plugins: silent when the old directory is absent" {
+	run _doctor_check_legacy_org_plugins
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: silent when the old directory is empty" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD"
+	run _doctor_check_legacy_org_plugins
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: warns for a plugin the new directory lacks" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD/acme-tools"
+	run _doctor_check_legacy_org_plugins
+	[[ $status -eq 0 ]]
+	[[ $output == *'[WARN]'*'Org plugins: 1 entry is in '"$_DOCTOR_ORG_PLUGINS_OLD"* ]]
+	[[ $output == *'no longer reads'* ]]
+	[[ $output == *"Not in $_DOCTOR_ORG_PLUGINS_NEW: acme-tools"* ]]
+	[[ $output == *"Fix: sudo mkdir -p $_DOCTOR_ORG_PLUGINS_NEW && sudo cp -a $_DOCTOR_ORG_PLUGINS_OLD/. $_DOCTOR_ORG_PLUGINS_NEW/"* ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: a warning is not a failure" {
+	# Asserted directly: `run` would discard a _doctor_failures change.
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD/acme-tools"
+	_doctor_check_legacy_org_plugins > /dev/null
+	[[ $_doctor_failures -eq 0 ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: names only the plugins that were not moved" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD/moved" \
+		"$_DOCTOR_ORG_PLUGINS_OLD/left-one" \
+		"$_DOCTOR_ORG_PLUGINS_OLD/left-two" \
+		"$_DOCTOR_ORG_PLUGINS_NEW/moved"
+	run _doctor_check_legacy_org_plugins
+	[[ $output == *'Org plugins: 2 entries are in '* ]]
+	[[ $output == *': left-one left-two'* ]]
+	[[ $output != *' moved'* ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: silent once every plugin is in the new directory" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD/acme-tools" \
+		"$_DOCTOR_ORG_PLUGINS_NEW/acme-tools" \
+		"$_DOCTOR_ORG_PLUGINS_NEW/only-in-new"
+	run _doctor_check_legacy_org_plugins
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: a dangling symlink of the same name in the new directory counts as moved" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD/acme-tools" "$_DOCTOR_ORG_PLUGINS_NEW"
+	ln -s "$TEST_TMP/gone" "$_DOCTOR_ORG_PLUGINS_NEW/acme-tools"
+	run _doctor_check_legacy_org_plugins
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: counts a plain file and a dangling symlink, skips dotfiles" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD"
+	: > "$_DOCTOR_ORG_PLUGINS_OLD/marketplace.json"
+	ln -s "$TEST_TMP/gone" "$_DOCTOR_ORG_PLUGINS_OLD/linked-plugin"
+	: > "$_DOCTOR_ORG_PLUGINS_OLD/.DS_Store"
+	run _doctor_check_legacy_org_plugins
+	[[ $output == *'Org plugins: 2 entries are in '* ]]
+	[[ $output == *'linked-plugin'* ]]
+	[[ $output == *'marketplace.json'* ]]
+	[[ $output != *'.DS_Store'* ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: only dotfiles left is silent" {
+	mkdir -p "$_DOCTOR_ORG_PLUGINS_OLD"
+	: > "$_DOCTOR_ORG_PLUGINS_OLD/.DS_Store"
+	run _doctor_check_legacy_org_plugins
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_legacy_org_plugins: defaults to the two /etc paths" {
+	# The setup overrides keep the host's /etc out of every other
+	# test; this pins what a real run reads.
+	run declare -f _doctor_check_legacy_org_plugins
+	[[ $output == *'old="${_DOCTOR_ORG_PLUGINS_OLD:-/etc/claude/org-plugins}"'* ]]
+	[[ $output == *'new="${_DOCTOR_ORG_PLUGINS_NEW:-/etc/claude-desktop/org-plugins}"'* ]]
+}
+
+@test "run_doctor: runs the legacy org-plugins check" {
+	# Structural pin: run_doctor runs every host check, so it is not
+	# exercised end to end here.
+	run declare -f run_doctor
+	[[ $output == *'_doctor_check_legacy_org_plugins'* ]]
 }
 
 # =============================================================================
@@ -786,21 +1420,288 @@ _hide_pkg_tools() {
 @test "_check_cowork_stack: firmware found at an official probe path passes" {
 	export _DOCTOR_OVMF_PATHS="$TEST_TMP/OVMF_CODE.fd"
 	: > "$_DOCTOR_OVMF_PATHS"
+	: > "$TEST_TMP/OVMF_VARS.fd"
 	run _check_cowork_stack debian
 	[[ $status -eq 0 ]]
 	[[ $output == *"Firmware: $_DOCTOR_OVMF_PATHS"* ]]
-	[[ $output != *'none of the official probe paths'* ]]
+	[[ $output != *'none of the client-probed paths'* ]]
+	[[ $output != *'VARS template missing'* ]]
+}
+
+@test "_check_cowork_stack: CODE without its derived VARS file warns (#884)" {
+	# The pre-#884 RPM link: OVMF_CODE_4M.fd exists, but the client's
+	# derived OVMF_VARS_4M.fd does not (EL ships only OVMF_VARS.fd).
+	export _DOCTOR_OVMF_PATHS="$TEST_TMP/OVMF_CODE_4M.fd"
+	: > "$_DOCTOR_OVMF_PATHS"
+	: > "$TEST_TMP/OVMF_VARS.fd"
+	_cowork_incomplete=false
+	_check_cowork_stack debian >/dev/null
+	[[ $_cowork_incomplete == true ]]
+	run _check_cowork_stack debian
+	[[ $output == *"VARS template missing ($TEST_TMP/OVMF_VARS_4M.fd)"* ]]
+}
+
+@test "_check_cowork_stack: AAVMF CODE derives the AAVMF VARS path" {
+	export _DOCTOR_OVMF_PATHS="$TEST_TMP/AAVMF_CODE.fd"
+	: > "$_DOCTOR_OVMF_PATHS"
+	run _check_cowork_stack debian
+	[[ $output == *"VARS template missing ($TEST_TMP/AAVMF_VARS.fd)"* ]]
+	: > "$TEST_TMP/AAVMF_VARS.fd"
+	run _check_cowork_stack debian
+	[[ $output != *'VARS template missing'* ]]
 }
 
 @test "_check_cowork_stack: firmware absent from probe list warns (distro-layout note)" {
 	# A firmware file that exists elsewhere must NOT count — only the
-	# official probe paths do. Point the probe list at a nonexistent path.
+	# client-probed paths do. Point the probe list at a nonexistent path.
 	export _DOCTOR_OVMF_PATHS="$TEST_TMP/nope/OVMF_CODE.fd"
 	run _check_cowork_stack debian
 	[[ $status -eq 0 ]]
 	[[ $output == *'[WARN]'* ]]
-	[[ $output == *'none of the official probe paths'* ]]
-	[[ $output == *'edk2 layouts'* ]]
+	[[ $output == *'none of the client-probed paths'* ]]
+	[[ $output == *'openSUSE'* ]]
+}
+
+@test "_cowork_fw_probe_paths: x86_64 lists official paths, then edk2 and openSUSE (#884)" {
+	run _cowork_fw_probe_paths x86_64
+	[[ $output == '/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_CODE.fd:/usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/qemu/ovmf-x86_64-4m-code.bin' ]]
+}
+
+@test "_cowork_fw_probe_paths: aarch64 is the official AAVMF path only" {
+	run _cowork_fw_probe_paths aarch64
+	[[ $output == '/usr/share/AAVMF/AAVMF_CODE.fd' ]]
+}
+
+@test "_cowork_fw_probe_paths: edk2 tail matches what the asar patch appends" {
+	# Doctor must report the paths the patched client probes, no more and
+	# no fewer. Read the patch's list straight from its source.
+	local patch="$BATS_TEST_DIRNAME/../scripts/patches/cowork-firmware-probe.sh"
+	local appended
+	appended=$(sed -n '/^const extra = \[/,/^\];/p' "$patch" \
+		| grep -oE "'/[^']+'" | tr -d "'" | paste -sd:)
+	[[ -n $appended ]]
+	run _cowork_fw_probe_paths x86_64
+	[[ $output == "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_CODE.fd:$appended" ]]
+}
+
+@test "_check_cowork_stack: Arch edk2 layout pairs CODE with its VARS (#884)" {
+	# Arch ships OVMF_CODE.4m.fd beside OVMF_VARS.4m.fd; the client's
+	# replace("OVMF_CODE","OVMF_VARS") lands on the real file.
+	mkdir -p "$TEST_TMP/edk2/x64"
+	export _DOCTOR_OVMF_PATHS="$TEST_TMP/nope/OVMF_CODE.fd:$TEST_TMP/edk2/x64/OVMF_CODE.4m.fd"
+	: > "$TEST_TMP/edk2/x64/OVMF_CODE.4m.fd"
+	: > "$TEST_TMP/edk2/x64/OVMF_VARS.4m.fd"
+	run _check_cowork_stack arch
+	[[ $output == *"Firmware: $TEST_TMP/edk2/x64/OVMF_CODE.4m.fd"* ]]
+	[[ $output != *'VARS template missing'* ]]
+}
+
+@test "_check_cowork_stack: openSUSE layout pairs -code.bin with -vars.bin" {
+	# openSUSE ships ovmf-x86_64-4m-code.bin beside -4m-vars.bin; the
+	# patched client's extra replace("-code.bin","-vars.bin") lands on
+	# the real file, and doctor must derive the same path.
+	mkdir -p "$TEST_TMP/qemu"
+	export _DOCTOR_OVMF_PATHS="$TEST_TMP/nope/OVMF_CODE.fd:$TEST_TMP/qemu/ovmf-x86_64-4m-code.bin"
+	: > "$TEST_TMP/qemu/ovmf-x86_64-4m-code.bin"
+	run _check_cowork_stack opensuse-leap
+	[[ $output == *"VARS template missing ($TEST_TMP/qemu/ovmf-x86_64-4m-vars.bin)"* ]]
+	: > "$TEST_TMP/qemu/ovmf-x86_64-4m-vars.bin"
+	run _check_cowork_stack opensuse-leap
+	[[ $output == *"Firmware: $TEST_TMP/qemu/ovmf-x86_64-4m-code.bin"* ]]
+	[[ $output != *'VARS template missing'* ]]
+}
+
+# =============================================================================
+# _check_cowork_stack: QEMU binary (EL qemu-kvm via _DOCTOR_QEMU_KVM, #884)
+# =============================================================================
+
+# Make `command -v qemu-system-*` miss so the host's qemu can't leak in.
+_hide_host_qemu() {
+	command() {
+		[[ $1 == '-v' && $2 == qemu-system-* ]] && return 1
+		builtin command "$@"
+	}
+}
+
+_stub_doctor_qemu_kvm() {
+	printf '#!/bin/sh\nexit 0\n' > "$TEST_TMP/qemu-kvm"
+	chmod +x "$TEST_TMP/qemu-kvm"
+	export _DOCTOR_QEMU_KVM="$TEST_TMP/qemu-kvm"
+	export _DOCTOR_OVMF_PATHS="$TEST_TMP/OVMF_CODE.fd"
+	: > "$_DOCTOR_OVMF_PATHS"
+}
+
+# The link setup_cowork_qemu_path makes.
+_doctor_qemu_shim() {
+	printf '%s' "$XDG_CACHE_HOME/claude-desktop-debian/bin/qemu-system-x86_64"
+}
+
+# Assert directly, not via `run`: a `run` subshell would discard the
+# _cowork_incomplete mutations the warning tests check.
+@test "_check_cowork_stack: EL qemu-kvm passes and names the launcher shim" {
+	uname() { echo x86_64; }
+	_hide_host_qemu
+	_stub_doctor_qemu_kvm
+	mkdir -p "$(dirname "$(_doctor_qemu_shim)")"
+	ln -s "$TEST_TMP/qemu-kvm" "$(_doctor_qemu_shim)"
+	_check_cowork_stack centos > "$TEST_TMP/out"
+	grep -qF "QEMU: $TEST_TMP/qemu-kvm (the launcher exposes it as" \
+		"$TEST_TMP/out"
+	run grep -q 'not found on PATH' "$TEST_TMP/out"
+	[[ $status -ne 0 ]]
+}
+
+@test "_check_cowork_stack: EL qemu-kvm without the shim link warns" {
+	uname() { echo x86_64; }
+	_hide_host_qemu
+	_stub_doctor_qemu_kvm
+	_cowork_incomplete=false
+	_check_cowork_stack centos > "$TEST_TMP/out"
+	grep -qF "QEMU: $TEST_TMP/qemu-kvm found, but $(_doctor_qemu_shim) is missing or does not point at it" \
+		"$TEST_TMP/out"
+	grep -qF 'launch Claude Desktop once' "$TEST_TMP/out"
+	run grep -q 'PASS.*QEMU' "$TEST_TMP/out"
+	[[ $status -ne 0 ]]
+	[[ $_cowork_incomplete == true ]]
+}
+
+@test "_check_cowork_stack: shim link pointing elsewhere warns" {
+	uname() { echo x86_64; }
+	_hide_host_qemu
+	_stub_doctor_qemu_kvm
+	mkdir -p "$(dirname "$(_doctor_qemu_shim)")"
+	ln -s "$TEST_TMP/other-qemu" "$(_doctor_qemu_shim)"
+	_cowork_incomplete=false
+	_check_cowork_stack centos > "$TEST_TMP/out"
+	grep -qF 'is missing or does not point at it' "$TEST_TMP/out"
+	[[ $_cowork_incomplete == true ]]
+}
+
+@test "_check_cowork_stack: no qemu anywhere warns with the EL dnf hint" {
+	_hide_host_qemu
+	_cowork_incomplete=false
+	_check_cowork_stack rocky > "$TEST_TMP/out"
+	grep -q 'not found on PATH' "$TEST_TMP/out"
+	grep -qF 'sudo dnf install qemu-kvm' "$TEST_TMP/out"
+	[[ $_cowork_incomplete == true ]]
+}
+
+# =============================================================================
+# _check_device_registry: ant-device-registry.json rows (#780, path via
+# _DOCTOR_DEVICE_REGISTRY). Diagnostic-only — INFO or silent, never
+# WARN/FAIL, and must never flip _cowork_incomplete.
+# =============================================================================
+
+@test "_check_device_registry: absent file emits nothing" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/no-registry.json"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_check_device_registry: none-only value reports not registered yet as INFO" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"acct":"none:123"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'not registered yet'* ]]
+	[[ $output == *'#780'* ]]
+	# Upstream ships a TPM backend and keyless registration, so the
+	# doctor must not claim Linux cannot register (#913).
+	[[ $output != *'no hardware-backed'* ]]
+	[[ $output != *'upstream gap'* ]]
+	[[ $output != *'[FAIL]'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_check_device_registry: keyless row reports registered" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"keyless:acct":"kl1:0000-1111"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'registered (keyless device)'* ]]
+	[[ $output != *'not registered'* ]]
+	[[ $output != *'[FAIL]'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_check_device_registry: a keyless key alone reports registered" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"keyless:acct":"x"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'registered (keyless device)'* ]]
+}
+
+@test "_check_device_registry: a kl1 value alone reports registered" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"acct":"kl1:0000-1111"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'registered (keyless device)'* ]]
+}
+
+@test "_check_device_registry: a registry with no known row emits nothing" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{}' > "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_check_device_registry: a stale none row next to a keyless row is registered" {
+	# The app leaves the old none row in place when it later
+	# registers keyless — the shape of a real upgraded profile.
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"acct":"none:123","keyless:acct":"kl1:0000-1111"}' \
+		> "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'registered (keyless device)'* ]]
+	[[ $output != *'not registered'* ]]
+}
+
+@test "_check_device_registry: pk1 wins over a keyless row" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"keyless:acct":"kl1:0000-1111","acct":"pk1:deadbeef:rowpk"}' \
+		> "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'TPM-backed device key'* ]]
+	[[ $output != *'keyless'* ]]
+}
+
+@test "_check_device_registry: pk1 value reports registered" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"acct":"pk1:deadbeef:rowpk"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'registered (TPM-backed device key)'* ]]
+	[[ $output != *'not registered'* ]]
+}
+
+@test "_check_device_registry: never flips _cowork_incomplete" {
+	# Call the helper directly (not via `run`) — `run` executes in a
+	# subshell, so a flag mutation there is invisible to the test shell.
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"acct":"none:123"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	_cowork_incomplete=false
+	_check_device_registry "$TEST_TMP/config" > "$TEST_TMP/out"
+	[[ $_cowork_incomplete == false ]]
+
+	echo '{"keyless:acct":"kl1:0000-1111"}' > "$_DOCTOR_DEVICE_REGISTRY"
+	_check_device_registry "$TEST_TMP/config" > "$TEST_TMP/out"
+	[[ $_cowork_incomplete == false ]]
+}
+
+@test "_check_device_registry: mixed pk1+none prefers registered" {
+	export _DOCTOR_DEVICE_REGISTRY="$TEST_TMP/registry.json"
+	echo '{"acct1":"none:123","acct2":"pk1:deadbeef:rowpk"}' \
+		> "$_DOCTOR_DEVICE_REGISTRY"
+	run _check_device_registry "$TEST_TMP/config"
+	[[ $status -eq 0 ]]
+	[[ $output == *'registered (TPM-backed device key)'* ]]
+	[[ $output != *'not registered'* ]]
 }
 
 # =============================================================================
@@ -883,14 +1784,22 @@ PKGS
 # (sources dir via _DOCTOR_APT_SOURCES_DIR; deb-family only)
 # =============================================================================
 
-# Stub dpkg-query answering the ${Maintainer} and ${Version} probes for
-# the package claude-desktop. $1 = maintainer, $2 = version; empty
-# values model "package not installed" (query fails).
+# Stub dpkg-query answering the ${db:Status-Status}, ${Maintainer} and
+# ${Version} probes for the package claude-desktop. $1 = maintainer,
+# $2 = version, $3 = install status (default 'installed'); empty
+# maintainer/version model "package not installed" (query fails), and
+# the status probe fails the same way so a not-installed package also
+# fails the caller's status gate.
 _stub_dpkg_query() {
 	_STUB_DPKG_MAINTAINER="$1"
 	_STUB_DPKG_VERSION="$2"
+	_STUB_DPKG_STATUS="${3:-installed}"
 	dpkg-query() {
 		case "$2" in
+			*Status*)
+				[[ -n $_STUB_DPKG_VERSION ]] || return 1
+				printf '%s' "$_STUB_DPKG_STATUS"
+				;;
 			*Maintainer*)
 				[[ -n $_STUB_DPKG_MAINTAINER ]] || return 1
 				printf '%s' "$_STUB_DPKG_MAINTAINER"
@@ -994,6 +1903,236 @@ LIST
 	[[ $output == *'sudo apt install claude-desktop-unofficial'* ]]
 }
 
+@test "_check_name_collision: removed-but-not-purged pre-rename record (config-files) stays silent (#711 follow-up)" {
+	# apt remove without --purge leaves a config-files (rc) record for
+	# a pre-rename claude-desktop; dpkg-query still answers Maintainer
+	# and Version for it. Must not warn about software no longer
+	# installed.
+	_stub_dpkg_query 'aaddrick <aaddrick@gmail.com>' '1.11847.5' \
+		'config-files'
+	_stub_dpkg_compare
+	export _DOCTOR_APT_SOURCES_DIR="$TEST_TMP/sources.list.d"
+	mkdir -p "$_DOCTOR_APT_SOURCES_DIR"
+	run _check_name_collision
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+	[[ $output != *'[WARN]'* ]]
+	[[ $output != *'pre-rename'* ]]
+}
+
+@test "_check_name_collision: removed-but-not-purged transitional dummy (config-files, >=1.16000) with repo configured stays silent (#711 follow-up)" {
+	# The transitional claude-desktop 1.16000.0 dummy autoremoved to rc
+	# state post-migration: non-Anthropic maintainer + version
+	# >= 1.16000 + repo configured would otherwise fall through to the
+	# repo_found branch and report an install that is no longer there.
+	_stub_dpkg_query 'Claude Desktop Team <noreply@example.com>' \
+		'1.16000.0' 'config-files'
+	_stub_dpkg_compare
+	_write_official_apt_source
+	run _check_name_collision
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+	[[ $output != *'Anthropic'* ]]
+	[[ $output != *'[INFO]'* ]]
+}
+
+# =============================================================================
+# _doctor_check_userns_apparmor
+# =============================================================================
+
+# Put the check into the "restriction in force + deb Electron present"
+# state via the path hooks; tests then control the loaded-set / profile
+# paths to drive the inner branches. The root-only EUID==0 variant of
+# the present-on-disk INFO line is untested (suite runs non-root).
+_userns_in_force() {
+	printf '1\n' > "$TEST_TMP/userns"
+	: > "$TEST_TMP/deb-electron"
+	_DOCTOR_USERNS_PATH="$TEST_TMP/userns"
+	_DOCTOR_DEB_ELECTRON="$TEST_TMP/deb-electron"
+}
+
+@test "_doctor_check_userns_apparmor: restriction not in force — silent" {
+	printf '0\n' > "$TEST_TMP/userns"
+	: > "$TEST_TMP/deb-electron"
+	_DOCTOR_USERNS_PATH="$TEST_TMP/userns"
+	_DOCTOR_DEB_ELECTRON="$TEST_TMP/deb-electron"
+	run _doctor_check_userns_apparmor
+	[[ $status -eq 0 ]]
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_userns_apparmor: in force but no deb Electron — silent" {
+	printf '1\n' > "$TEST_TMP/userns"
+	_DOCTOR_USERNS_PATH="$TEST_TMP/userns"
+	_DOCTOR_DEB_ELECTRON="$TEST_TMP/no-deb-electron"
+	run _doctor_check_userns_apparmor
+	[[ -z $output ]]
+}
+
+@test "_doctor_check_userns_apparmor: profile loaded — PASS" {
+	_userns_in_force
+	printf 'claude-desktop-unofficial (enforce)\nfirefox (enforce)\n' \
+		> "$TEST_TMP/loaded"
+	_DOCTOR_AA_LOADED="$TEST_TMP/loaded"
+	run _doctor_check_userns_apparmor
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'profile loaded'* ]]
+}
+
+@test "_doctor_check_userns_apparmor: not loaded, profile on disk — WARN + load hint" {
+	_userns_in_force
+	# claude-desktop (unconfined) is the official package's profile —
+	# the co-install near-miss the ^claude-desktop-unofficial anchor
+	# exists to disambiguate. A loosened grep false-PASSes here.
+	printf 'firefox (enforce)\nclaude-desktop (unconfined)\n' \
+		> "$TEST_TMP/loaded"
+	_DOCTOR_AA_LOADED="$TEST_TMP/loaded"
+	: > "$TEST_TMP/profile"
+	_DOCTOR_AA_PROFILE="$TEST_TMP/profile"
+	run _doctor_check_userns_apparmor
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'Claude profile not loaded'* ]]
+	[[ $output == *'apparmor_parser -r'* ]]
+}
+
+@test "_doctor_check_userns_apparmor: not loaded, profile absent — WARN + no-profile hint" {
+	_userns_in_force
+	# Same co-install near-miss: official profile loaded, ours absent.
+	printf 'firefox (enforce)\nclaude-desktop (unconfined)\n' \
+		> "$TEST_TMP/loaded"
+	_DOCTOR_AA_LOADED="$TEST_TMP/loaded"
+	_DOCTOR_AA_PROFILE="$TEST_TMP/no-profile"
+	run _doctor_check_userns_apparmor
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'No profile found'* ]]
+}
+
+@test "_doctor_check_userns_apparmor: loaded set unreadable, profile on disk — INFO (not PASS)" {
+	_userns_in_force
+	# Nonexistent loaded path → cat yields empty → "present on disk"
+	# branch (mirrors non-root / securityfs-unmounted hosts).
+	_DOCTOR_AA_LOADED="$TEST_TMP/no-loaded"
+	: > "$TEST_TMP/profile"
+	_DOCTOR_AA_PROFILE="$TEST_TMP/profile"
+	run _doctor_check_userns_apparmor
+	[[ $output == *'present on disk'* ]]
+	[[ $output != *'[PASS]'* ]]
+}
+
+@test "_doctor_check_userns_apparmor: restricted, no profile anywhere — WARN" {
+	_userns_in_force
+	_DOCTOR_AA_LOADED="$TEST_TMP/no-loaded"
+	_DOCTOR_AA_PROFILE="$TEST_TMP/no-profile"
+	run _doctor_check_userns_apparmor
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'no Claude profile found'* ]]
+}
+
+# =============================================================================
+# _doctor_check_bwrap_fallback: shell probe vs the deb's profile (#542)
+# =============================================================================
+
+# The probe runs outside any AppArmor profile, but on a deb install the
+# fallback daemon's bwrap inherits claude-desktop-unofficial. Tests stub
+# bwrap via _DOCTOR_BWRAP and the profile state via the userns hooks.
+
+# Write a bwrap stub at $TEST_TMP/bwrap that prints $1 to stderr and
+# exits $2 (default 1), and point the check at it.
+_stub_bwrap() {
+	printf '#!/bin/sh\necho "%s" >&2\nexit %s\n' "$1" "${2:-1}" \
+		> "$TEST_TMP/bwrap"
+	chmod +x "$TEST_TMP/bwrap"
+	_DOCTOR_BWRAP="$TEST_TMP/bwrap"
+	# Mount checks read the user's linux config; not under test here.
+	_doctor_check_bwrap_mounts() { :; }
+}
+
+# Ubuntu 24.04's actual denial text, from the #542 VM runs.
+_uid_map_denied='bwrap: setting up uid map: Permission denied'
+
+# Deb Electron present and our profile in the kernel's loaded set.
+_deb_profile_loaded() {
+	: > "$TEST_TMP/deb-electron"
+	_DOCTOR_DEB_ELECTRON="$TEST_TMP/deb-electron"
+	printf 'claude-desktop-unofficial (unconfined)\n' > "$TEST_TMP/loaded"
+	_DOCTOR_AA_LOADED="$TEST_TMP/loaded"
+}
+
+@test "_doctor_check_bwrap_fallback: probe succeeds — PASS" {
+	_stub_bwrap '' 0
+	run _doctor_check_bwrap_fallback ubuntu deb
+	[[ $output == *'sandbox probe succeeded'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_bwrap_fallback: deb, profile loaded — info, not WARN" {
+	_stub_bwrap "$_uid_map_denied"
+	_deb_profile_loaded
+	run _doctor_check_bwrap_fallback ubuntu deb
+	[[ $output == *'expected on a .deb install'* ]]
+	[[ $output == *'claude-desktop-unofficial AppArmor'* ]]
+	[[ $output != *'[WARN]'* ]]
+	[[ $output != *'confirm the profile is loaded'* ]]
+}
+
+@test "_doctor_check_bwrap_fallback: deb, loaded set unreadable, profile on disk — info + sudo hint" {
+	_stub_bwrap "$_uid_map_denied"
+	: > "$TEST_TMP/deb-electron"
+	_DOCTOR_DEB_ELECTRON="$TEST_TMP/deb-electron"
+	_DOCTOR_AA_LOADED="$TEST_TMP/no-loaded"
+	: > "$TEST_TMP/profile"
+	_DOCTOR_AA_PROFILE="$TEST_TMP/profile"
+	run _doctor_check_bwrap_fallback ubuntu deb
+	[[ $output == *'expected on a .deb install'* ]]
+	[[ $output == *'Re-run with sudo to confirm the profile is loaded'* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_bwrap_fallback: deb, profile not loaded — WARN" {
+	_stub_bwrap "$_uid_map_denied"
+	: > "$TEST_TMP/deb-electron"
+	_DOCTOR_DEB_ELECTRON="$TEST_TMP/deb-electron"
+	# The official package's profile is the near-miss: it must not count.
+	printf 'claude-desktop (unconfined)\n' > "$TEST_TMP/loaded"
+	_DOCTOR_AA_LOADED="$TEST_TMP/loaded"
+	run _doctor_check_bwrap_fallback ubuntu deb
+	[[ $output == *'[WARN]'*'sandbox probe failed'* ]]
+}
+
+@test "_doctor_check_bwrap_fallback: AppImage with the deb profile loaded — still WARN" {
+	# The profile pins the deb's Electron path; an AppImage run isn't
+	# under it even when the deb is installed alongside.
+	_stub_bwrap "$_uid_map_denied"
+	_deb_profile_loaded
+	run _doctor_check_bwrap_fallback ubuntu appimage
+	[[ $output == *'[WARN]'*'sandbox probe failed'* ]]
+	[[ $output != *'expected on a .deb install'* ]]
+}
+
+@test "_doctor_check_bwrap_fallback: deb, non-userns failure — still WARN" {
+	# Only user-namespace denials are explained by the profile.
+	_stub_bwrap 'bwrap: execvp true: No such file or directory'
+	_deb_profile_loaded
+	run _doctor_check_bwrap_fallback ubuntu deb
+	[[ $output == *'[WARN]'*'sandbox probe failed'* ]]
+	[[ $output != *'Likely cause'* ]]
+}
+
+@test "_doctor_check_bwrap_fallback: uid-map denial gets the userns hint" {
+	_stub_bwrap "$_uid_map_denied"
+	run _doctor_check_bwrap_fallback ubuntu
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'Likely cause: unprivileged user namespaces'* ]]
+}
+
+@test "run_doctor: passes the package type to _doctor_check_bwrap_fallback" {
+	# Structural pin, as for _doctor_check_pkg_version: the tests above
+	# pass the type directly. Without it the deb INFO branch is
+	# unreachable from a real --doctor run (the helper defaults to '').
+	run declare -f run_doctor
+	[[ $output == *'_doctor_check_bwrap_fallback "$_distro_id" "$package_type"'* ]]
+}
+
 # =============================================================================
 # _check_cowork_virtiofsd: mirror the client's probe, not "anywhere" (#771)
 # =============================================================================
@@ -1013,7 +2152,6 @@ _stub_vfsd() {
 @test "_check_cowork_virtiofsd: client-probed path passes" {
 	_stub_vfsd "$TEST_TMP/usr/libexec/virtiofsd"
 	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/usr/libexec/virtiofsd"
-	_cowork_incomplete=false
 	run _check_cowork_virtiofsd debian ''
 	[[ $output == *'[PASS]'* ]]
 	[[ $output == *'client-probed path'* ]]
@@ -1023,7 +2161,6 @@ _stub_vfsd() {
 	_stub_vfsd "$TEST_TMP/resources/virtiofsd"
 	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/nonexistent"
 	export _COWORK_VFSD_PATHS="$TEST_TMP/nonexistent"
-	_cowork_incomplete=false
 	run _check_cowork_virtiofsd debian "$TEST_TMP/resources"
 	[[ $output == *'[PASS]'* ]]
 	[[ $output == *'bundled copy'* ]]
@@ -1033,7 +2170,6 @@ _stub_vfsd() {
 	_stub_vfsd "$TEST_TMP/usr/lib/virtiofsd"
 	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/nonexistent"
 	export _COWORK_VFSD_PATHS="$TEST_TMP/usr/lib/virtiofsd"
-	_cowork_incomplete=false
 	run _check_cowork_virtiofsd arch ''
 	[[ $output == *'[WARN]'* ]]
 	[[ $output == *'the client only'* ]]
@@ -1043,7 +2179,6 @@ _stub_vfsd() {
 @test "_check_cowork_virtiofsd: not found anywhere warns with package hint" {
 	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/nonexistent"
 	export _COWORK_VFSD_PATHS="$TEST_TMP/nonexistent"
-	_cowork_incomplete=false
 	run _check_cowork_virtiofsd arch ''
 	[[ $output == *'[WARN]'* ]]
 	[[ $output == *'virtiofsd: not found'* ]]
@@ -1055,7 +2190,461 @@ _stub_vfsd() {
 	printf 'x' > "$TEST_TMP/usr/libexec/virtiofsd"
 	chmod 444 "$TEST_TMP/usr/libexec/virtiofsd"
 	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/usr/libexec/virtiofsd"
-	_cowork_incomplete=false
 	run _check_cowork_virtiofsd debian ''
 	[[ $output == *'[PASS]'* ]]
+}
+
+@test "_check_cowork_virtiofsd: client-probed path preferred over bundled copy" {
+	_stub_vfsd "$TEST_TMP/usr/bin/virtiofsd"
+	_stub_vfsd "$TEST_TMP/resources/virtiofsd"
+	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/usr/bin/virtiofsd"
+	run _check_cowork_virtiofsd debian "$TEST_TMP/resources"
+	[[ $output == *'client-probed path'* ]]
+	[[ $output != *'bundled copy'* ]]
+}
+
+@test "_check_cowork_virtiofsd: bundled copy without exec bit does not pass (X_OK, like the client)" {
+	# The client resolves the bundled copy with X_OK; a mode-stripped
+	# resources/virtiofsd must fall through to WARN, not PASS.
+	mkdir -p "$TEST_TMP/resources"
+	printf 'x' > "$TEST_TMP/resources/virtiofsd"
+	chmod 644 "$TEST_TMP/resources/virtiofsd"
+	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/nonexistent"
+	export _COWORK_VFSD_PATHS="$TEST_TMP/nonexistent"
+	run _check_cowork_virtiofsd debian "$TEST_TMP/resources"
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'virtiofsd: not found'* ]]
+}
+
+# The _cowork_incomplete flag feeds run_doctor's Cowork readiness
+# summary. These tests call the helper DIRECTLY — `run` executes in a
+# subshell, so a flag mutation there is invisible to the test shell
+# and can never be asserted (output goes to a file to keep bats logs
+# clean).
+
+@test "_check_cowork_virtiofsd: PASS leaves _cowork_incomplete false" {
+	_stub_vfsd "$TEST_TMP/usr/libexec/virtiofsd"
+	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/usr/libexec/virtiofsd"
+	_cowork_incomplete=false
+	_check_cowork_virtiofsd debian '' > "$TEST_TMP/out"
+	[[ $_cowork_incomplete == false ]]
+	grep -q 'client-probed path' "$TEST_TMP/out"
+}
+
+@test "_check_cowork_virtiofsd: non-probed-path WARN flips _cowork_incomplete" {
+	_stub_vfsd "$TEST_TMP/usr/lib/virtiofsd"
+	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/nonexistent"
+	export _COWORK_VFSD_PATHS="$TEST_TMP/usr/lib/virtiofsd"
+	_cowork_incomplete=false
+	_check_cowork_virtiofsd arch '' > "$TEST_TMP/out"
+	[[ $_cowork_incomplete == true ]]
+	grep -q 'the client only' "$TEST_TMP/out"
+}
+
+@test "_check_cowork_virtiofsd: not-found WARN flips _cowork_incomplete" {
+	export _COWORK_VFSD_CLIENT_PATHS="$TEST_TMP/nonexistent"
+	export _COWORK_VFSD_PATHS="$TEST_TMP/nonexistent"
+	_cowork_incomplete=false
+	_check_cowork_virtiofsd arch '' > "$TEST_TMP/out"
+	[[ $_cowork_incomplete == true ]]
+	grep -q 'virtiofsd: not found' "$TEST_TMP/out"
+}
+
+# =============================================================================
+# cowork_node_has_features / _doctor_check_bwrap_node: bwrap runtime (#772)
+# =============================================================================
+
+# The bwrap daemon needs a node providing fs.statfsSync (18.15/16.19).
+# The doctor probes the capability, not the version — 18.0-18.14 has
+# major 18 but not the call.
+
+# Executable node stub at $1 that reports version $2 but fails the
+# capability probe (everything except --version exits 1).
+_stub_versioned_node() {
+	cat > "$1" <<-'SH'
+		#!/bin/sh
+		case "$1" in
+			--version) echo v18.0.0 ;;
+			*) exit 1 ;;
+		esac
+	SH
+	chmod +x "$1"
+}
+
+@test "cowork_node_has_features: real node provides fs.statfsSync" {
+	command -v node >/dev/null || skip 'node not installed'
+	cowork_node_has_features "$(command -v node)"
+}
+
+@test "cowork_node_has_features: capability-less node is rejected" {
+	_stub_versioned_node "$TEST_TMP/oldnode"
+	! cowork_node_has_features "$TEST_TMP/oldnode"
+}
+
+@test "cowork_node_has_features: missing or non-executable path is rejected" {
+	! cowork_node_has_features "$TEST_TMP/nonexistent"
+	printf 'x' > "$TEST_TMP/notexec"
+	! cowork_node_has_features "$TEST_TMP/notexec"
+}
+
+@test "_doctor_check_bwrap_node: capable node via COWORK_NODE_PATH passes" {
+	command -v node >/dev/null || skip 'node not installed'
+	export COWORK_NODE_PATH="$(command -v node)"
+	run _doctor_check_bwrap_node ''
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'bwrap daemon runtime'* ]]
+}
+
+@test "_doctor_check_bwrap_node: node lacking statfsSync warns, never passes" {
+	_stub_versioned_node "$TEST_TMP/oldnode"
+	export COWORK_NODE_PATH="$TEST_TMP/oldnode"
+	run _doctor_check_bwrap_node ''
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'lacks'* ]]
+	[[ $output == *'fs.statfsSync'* ]]
+	[[ $output != *'[PASS] bwrap daemon runtime'* ]]
+}
+
+@test "_doctor_check_bwrap_node: no node anywhere warns with install hint" {
+	# Shadow `command` so -v node/nodejs both miss (_skip_gtk_query
+	# pattern); COWORK_NODE_PATH must not leak in from the host env.
+	command() {
+		if [[ $1 == '-v' && ( $2 == 'node' || $2 == 'nodejs' ) ]]; then
+			return 1
+		fi
+		builtin command "$@"
+	}
+	unset COWORK_NODE_PATH
+	run _doctor_check_bwrap_node ''
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'no system node/nodejs'* ]]
+	[[ $output == *'18.15'* ]]
+}
+
+@test "_doctor_check_bwrap_node: shipped daemon present passes" {
+	command -v node >/dev/null || skip 'node not installed'
+	export COWORK_NODE_PATH="$(command -v node)"
+	mkdir -p "$TEST_TMP/resources"
+	printf '// daemon\n' > "$TEST_TMP/resources/cowork-vm-service.js"
+	run _doctor_check_bwrap_node "$TEST_TMP/resources"
+	[[ $output == *'cowork-vm-service.js present'* ]]
+}
+
+@test "_doctor_check_bwrap_node: missing daemon warns with reinstall hint" {
+	command -v node >/dev/null || skip 'node not installed'
+	export COWORK_NODE_PATH="$(command -v node)"
+	mkdir -p "$TEST_TMP/resources"
+	run _doctor_check_bwrap_node "$TEST_TMP/resources"
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'cowork-vm-service.js missing'* ]]
+	[[ $output == *'reinstall'* ]]
+}
+
+@test "_doctor_check_bwrap_node: WARN paths flip _cowork_incomplete" {
+	# Direct call — `run` subshells would discard the flag mutation.
+	export COWORK_NODE_PATH="$TEST_TMP/nonexistent"
+	_cowork_incomplete=false
+	_doctor_check_bwrap_node '' > "$TEST_TMP/out"
+	[[ $_cowork_incomplete == true ]]
+	grep -q 'no system node' "$TEST_TMP/out"
+}
+
+# =============================================================================
+# _doctor_check_electron_binary
+# =============================================================================
+
+@test "_doctor_check_electron_binary: provided path with parsable version — PASS" {
+	local bin="$TEST_TMP/electron"
+	printf '#!/bin/sh\n' > "$bin"
+	chmod +x "$bin"
+	_electron_version() { echo '28.1.0'; }
+	run _doctor_check_electron_binary "$bin"
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'Electron: v28.1.0'* ]]
+}
+
+@test "_doctor_check_electron_binary: provided path, unparsable version — PASS (found)" {
+	local bin="$TEST_TMP/electron"
+	printf '#!/bin/sh\n' > "$bin"
+	chmod +x "$bin"
+	_electron_version() { echo 'unknown'; }
+	run _doctor_check_electron_binary "$bin"
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'Electron: found at'* ]]
+}
+
+@test "_doctor_check_electron_binary: provided path missing — FAIL" {
+	run _doctor_check_electron_binary "$TEST_TMP/nope/electron"
+	[[ $output == *'[FAIL]'* ]]
+	[[ $output == *'not found at'* ]]
+	[[ $output == *'claude-desktop-unofficial'* ]]
+}
+
+@test "_doctor_check_electron_binary: no path, system electron on PATH — PASS (system)" {
+	command() {
+		if [[ $1 == '-v' && $2 == 'electron' ]]; then
+			echo '/usr/bin/electron'
+			return 0
+		fi
+		builtin command "$@"
+	}
+	_electron_version() { echo '28.1.0'; }
+	run _doctor_check_electron_binary ''
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'(system)'* ]]
+}
+
+@test "_doctor_check_electron_binary: no path, no system electron — FAIL" {
+	command() {
+		if [[ $1 == '-v' && $2 == 'electron' ]]; then
+			return 1
+		fi
+		builtin command "$@"
+	}
+	run _doctor_check_electron_binary ''
+	[[ $output == *'[FAIL]'* ]]
+	[[ $output == *'Electron binary not found'* ]]
+}
+
+# =============================================================================
+# _doctor_check_chrome_sandbox
+# =============================================================================
+
+# Shadow `stat -c %a/%U` with controlled perms/owner via globals (no
+# eval — see the bash style guide).
+_stub_stat_perms=''
+_stub_stat_owner=''
+_stub_stat() {
+	_stub_stat_perms="$1"
+	_stub_stat_owner="$2"
+	stat() {
+		if [[ $2 == '%a' ]]; then
+			echo "$_stub_stat_perms"
+		else
+			echo "$_stub_stat_owner"
+		fi
+	}
+}
+
+@test "_doctor_check_chrome_sandbox: 4755 + root — PASS" {
+	# Neutralize the hardcoded deb path so the test is host-independent.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/no-deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	_stub_stat '4755' 'root'
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *'permissions OK'* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: wrong perms — FAIL (real stat)" {
+	# Deliberately NO stat stub: a real 0644 file exercises the actual
+	# `stat -c '%a'/'%U'` invocation and its parse. The stub keys on
+	# \$2 == '%a', so it would keep passing if the real call's flags
+	# regressed (e.g. stat -c -> stat -f); real output can't.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/no-deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	chmod 0644 "$TEST_TMP/app/chrome-sandbox"
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *'[FAIL]'* ]]
+	[[ $output == *'perms=644'* ]]
+	[[ $output == *"owner=$(id -un)"* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: wrong owner — FAIL" {
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/no-deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	_stub_stat '4755' 'nobody'
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *'[FAIL]'* ]]
+	[[ $output == *'owner=nobody'* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: no sandbox anywhere — WARN" {
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/no-deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	# No chrome-sandbox file created next to electron.
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *'[WARN]'* ]]
+	[[ $output == *'not found'* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: electron-adjacent sandbox wins when both exist (single report)" {
+	# FLIPPED from #745's deb-path-wins expectation: this fix judges
+	# ONLY the running binary's sandbox when an electron path is given,
+	# so with both files present the electron-adjacent one is reported.
+	# Still pins the single-report contract.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/deb-sandbox"
+	: > "$TEST_TMP/deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	_stub_stat '4755' 'root'
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *"$TEST_TMP/app/chrome-sandbox"* ]]
+	[[ $output != *"$TEST_TMP/deb-sandbox"* ]]
+	[[ $(grep -c 'Chrome sandbox' <<< "$output") -eq 1 ]]
+}
+
+@test "_doctor_check_chrome_sandbox: deb path used when no electron path given" {
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/deb-sandbox"
+	: > "$TEST_TMP/deb-sandbox"
+	_stub_stat '4755' 'root'
+	run _doctor_check_chrome_sandbox ''
+	[[ $output == *'[PASS]'* ]]
+	[[ $output == *"$TEST_TMP/deb-sandbox"* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: ignores a stale deb sandbox when an electron path is given" {
+	# Regression guard (#714-class false green): a valid deb sandbox
+	# exists, but the running binary (electron_path) has none. The old
+	# code validated the deb path and reported PASS for a sandbox that
+	# is not in use. The deb path must be ignored entirely -> WARN,
+	# never PASS.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/deb-sandbox"
+	: > "$TEST_TMP/deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	# No chrome-sandbox next to electron.
+	_stub_stat '4755' 'root'
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *'[WARN]'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *"$TEST_TMP/deb-sandbox"* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: judges the electron-path sandbox, not the deb one, when both exist" {
+	# Regression guard: the running binary's sandbox has the wrong perms
+	# (0755) while a stale deb sandbox is fine (4755 root). The old code
+	# checked the deb path first and PASSed; the electron-path sandbox
+	# is the one that must be judged -> FAIL.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/deb-sandbox"
+	: > "$TEST_TMP/deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	# Path-aware stub: electron's sandbox is bad, everything else good.
+	stat() {
+		if [[ $3 == "$TEST_TMP/app/chrome-sandbox" ]]; then
+			if [[ $2 == '%a' ]]; then echo '0755'; else echo 'root'; fi
+		else
+			if [[ $2 == '%a' ]]; then echo '4755'; else echo 'root'; fi
+		fi
+	}
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron"
+	[[ $output == *'[FAIL]'* ]]
+	[[ $output == *'perms=0755'* ]]
+	[[ $output != *'[PASS]'* ]]
+}
+
+@test "_doctor_check_chrome_sandbox: appimage package type — INFO, no stat, no FAIL" {
+	# #785: the AppImage stages chrome-sandbox but its permission
+	# normalization drops the setuid bit and the mount/extract dir is
+	# owned by the running user, so the perms check always FAILed with
+	# an unactionable `sudo chown root:root /tmp/.mount_.../` hint --
+	# and it is moot anyway (the nosuid mount means the helper never
+	# runs; Chromium uses the userns sandbox or --no-sandbox, #884).
+	# A 0644 adjacent sandbox, the worst case, must still produce a
+	# single _info line and no stat call at all.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/no-deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	chmod 0644 "$TEST_TMP/app/chrome-sandbox"
+	# Tripwire: any stat call would print this and break the
+	# assertions below, so the "no stat" half is enforced, not
+	# decoration.
+	stat() { echo 'STAT-WAS-CALLED'; }
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron" 'appimage'
+	[[ $status -eq 0 ]]
+	[[ $output != *'STAT-WAS-CALLED'* ]]
+	[[ $output != *'[FAIL]'* ]]
+	[[ $output != *'[WARN]'* ]]
+	[[ $output != *'[PASS]'* ]]
+	[[ $output != *'sudo chown'* ]]
+	[[ $output == *'setuid helper not used'* ]]
+	[[ $output == *'nosuid'* ]]
+	[[ $(grep -c 'Chrome sandbox' <<< "$output") -eq 1 ]]
+}
+
+@test "_doctor_check_chrome_sandbox: deb type still judges perms (#785 gate is appimage-only)" {
+	# Guards the gate's blast radius: the same bad 0644 sandbox must
+	# still FAIL when the package type is deb.
+	_DOCTOR_DEB_SANDBOX="$TEST_TMP/no-deb-sandbox"
+	mkdir -p "$TEST_TMP/app"
+	: > "$TEST_TMP/app/chrome-sandbox"
+	chmod 0644 "$TEST_TMP/app/chrome-sandbox"
+	run _doctor_check_chrome_sandbox "$TEST_TMP/app/electron" 'deb'
+	[[ $output == *'[FAIL]'* ]]
+	[[ $output == *'perms=644'* ]]
+}
+
+# -- _doctor_check_desktop_entry (#972 Homebrew tap) --
+# A brew keg is recognised from the electron path AppRun resolves into
+# <prefix>/Cellar/claude-desktop-unofficial/<version>/libexec/...
+
+_brew_keg() {
+	brew_prefix="$TEST_TMP/linuxbrew"
+	brew_electron="$brew_prefix/Cellar/claude-desktop-unofficial/1.2.3-4.5.6"
+	brew_electron+='/libexec/usr/lib/claude-desktop/claude-desktop'
+	brew_entry="$brew_prefix/share/applications"
+	brew_entry+='/io.github.aaddrick.claude-desktop-debian.desktop'
+}
+
+@test "_doctor_check_desktop_entry: deb/rpm entry passes" {
+	: > "$_DOCTOR_DESKTOP_FILE"
+	run _doctor_check_desktop_entry '/usr/lib/claude-desktop-unofficial/claude-desktop'
+	[[ $status -eq 0 ]]
+	[[ $output == *"[PASS]"*"Desktop entry: $_DOCTOR_DESKTOP_FILE"* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_desktop_entry: AppImage keeps the expected warning" {
+	run _doctor_check_desktop_entry '/tmp/.mount_Claude/usr/lib/claude-desktop/claude-desktop'
+	[[ $status -eq 0 ]]
+	[[ $output == *'[WARN]'*'expected for AppImage installs'* ]]
+	[[ $output != *'Homebrew'* ]]
+}
+
+@test "_doctor_check_desktop_entry: Homebrew entry on XDG_DATA_DIRS passes" {
+	_brew_keg
+	mkdir -p "${brew_entry%/*}" && : > "$brew_entry"
+	export XDG_DATA_DIRS="/usr/share:$brew_prefix/share"
+	run _doctor_check_desktop_entry "$brew_electron"
+	[[ $status -eq 0 ]]
+	[[ $output == *"[PASS]"*"$brew_entry (Homebrew)"* ]]
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_desktop_entry: Homebrew share missing from XDG_DATA_DIRS warns" {
+	# Unset XDG_DATA_DIRS means the spec default, which has no brew share.
+	_brew_keg
+	mkdir -p "${brew_entry%/*}" && : > "$brew_entry"
+	run _doctor_check_desktop_entry "$brew_electron"
+	[[ $status -eq 0 ]]
+	[[ $output == *"[PASS]"*"(Homebrew)"* ]]
+	[[ $output == *'[WARN]'*"$brew_prefix/share is not in XDG_DATA_DIRS"* ]]
+	[[ $output == *'environment.d/homebrew.conf'* ]]
+	[[ $output != *'expected for AppImage installs'* ]]
+}
+
+@test "_doctor_check_desktop_entry: trailing slash in XDG_DATA_DIRS still matches" {
+	_brew_keg
+	mkdir -p "${brew_entry%/*}" && : > "$brew_entry"
+	export XDG_DATA_DIRS="/usr/share/:$brew_prefix/share/"
+	run _doctor_check_desktop_entry "$brew_electron"
+	[[ $output != *'[WARN]'* ]]
+}
+
+@test "_doctor_check_desktop_entry: Homebrew keg without its entry warns with a fix" {
+	_brew_keg
+	run _doctor_check_desktop_entry "$brew_electron"
+	[[ $status -eq 0 ]]
+	[[ $output == *'[WARN]'*"not found in $brew_prefix/share/applications (Homebrew install)"* ]]
+	[[ $output == *'brew reinstall claude-desktop-unofficial'* ]]
+	[[ $output != *'[PASS]'* ]]
+}
+
+@test "run_doctor: delegates the desktop entry check with the electron path" {
+	# Structural pin, like the other run_doctor delegation checks.
+	run declare -f run_doctor
+	[[ $output == *'_doctor_check_desktop_entry "$electron_path"'* ]]
 }

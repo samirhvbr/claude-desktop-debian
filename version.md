@@ -1,7 +1,7 @@
 # Version — samirhvbr fork of Claude Desktop for Debian
 
-**Current version:** `0.1.0`
-**Upstream:** [aaddrick/claude-desktop-debian](https://github.com/aaddrick/claude-desktop-debian) @ `4ef1cd86` (`main`) — 6 commits of ours past it
+**Current version:** `0.1.1`
+**Upstream:** [aaddrick/claude-desktop-debian](https://github.com/aaddrick/claude-desktop-debian) @ `d5637719` (`v3.3.26+claude19.39161.7`)
 
 The **first semver in this file is ours**, and that is not cosmetic: everything
 that reads a version here takes the first one it finds. Pointing that at the
@@ -29,6 +29,21 @@ Where this fork's CI runs: [`docs/ci.md`](docs/ci.md).
 
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
+
+## 0.1.1 - sync the fork with upstream v3.3.26+claude19.39161.7
+
+Merged upstream `main` at `d5637719`, tagged `v3.3.26+claude19.39161.7`, 695
+commits after `4ef1cd86`. It merged clean, with no upstream commit rewritten.
+The tree differs from the upstream only in `.claude/settings.json`,
+`docs/ci.md`, `update.sh` and `version.md`.
+
+This stops one commit short of the upstream's `main` on purpose. The next one,
+`c96ef07a`, only raises Claude Desktop to `19.56994.1`, and no package builds
+there: the upstream's own Cowork patch does not fit that version yet. This
+fork's CI failed on it in all six package builds.
+
+The build now repacks Claude Desktop `19.39161.7`. The upstream's own
+[`CHANGELOG.md`](CHANGELOG.md) says what changed in between.
 
 ## 0.1.0 - docs/ci.md says where this fork's CI runs
 

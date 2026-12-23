@@ -81,7 +81,7 @@ jobs:
     name: Create Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test-flags, build, test-artifacts, test-artifacts-arm64]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
@@ -122,6 +122,44 @@ jobs:
           name: package-arm64-appimage
           path: artifacts/
 
+      # --- Reference-source tooling ---
+      #
+      # asar and prettier belong to "Generate and upload reference
+      # source" at the end of this job, which has nothing to do with
+      # release notes. This install stays ungated on purpose: when
+      # claude-desktop-versions went private on 2026-07-24 its
+      # continue-on-error checkout still rendered green, but its
+      # *outcome* was failure, so every step gated on it skipped —
+      # including the asar install. The reference-source step then
+      # exited 127, failing the release job and skipping the four
+      # publish jobs that carry `needs: [release]`.
+
+      # Node 22, not 20: asar declares engines.node >=22.12.0 from
+      # 4.0.0 onward, and the claude-code CLI installed further down
+      # declares >=22.0.0. Neither install fails loudly below that —
+      # what it does depends on the runner's npm. A bare install is a
+      # range spec, and npm-pick-manifest >=9.1.0 (npm >=10.8.2, the
+      # npm Node 20 bundles) stops taking the latest-tag shortcut when
+      # engines mismatch, so Node 20 quietly resolves asar 3.4.1 and
+      # CLI 2.1.197 instead. Older npm keeps the shortcut: it resolves
+      # 4.3.0, whose EBADENGINE is only a warning, leaving an asar
+      # that `command -v` finds and that dies on first use — the
+      # shape #839 was reported as, from a host whose npm is packaged
+      # separately from its Node. Both outcomes are silent, so pin
+      # the runtime and the resolved versions are ours rather than
+      # the runner's. Package names are spelled bare on purpose —
+      # tests/ci-release-job.bats greps this region for the npm
+      # specifiers without stripping comments first.
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install asar and prettier
+        continue-on-error: true
+        run: npm install -g @electron/asar prettier
+
       # --- Release notes generation (inline, with fallback) ---
 
       - name: Checkout claude-desktop-versions
@@ -139,24 +177,36 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Node.js 20
-        if: steps.checkout_versions.outcome == 'success'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        continue-on-error: true
-        with:
-          node-version: "20"
-
       - name: Install difftastic
         if: steps.checkout_versions.outcome == 'success'
         continue-on-error: true
+        # Pinned by release and SHA-256, like the actions and the CLI in
+        # this job, so a bump is deliberate. The floating
+        # `latest/download` URL broke when 0.71.0 put the version in the
+        # asset name, and failed silently here (continue-on-error) on
+        # every release since.
+        env:
+          DIFFT_VERSION: '0.71.0'
+          DIFFT_SHA256: '61aea5394a53c56f144637cf39b3a0c0dafa27769731745e5851ff276e6478da'
         run: |
-          curl -fsSL https://github.com/Wilfred/difftastic/releases/latest/download/difft-x86_64-unknown-linux-gnu.tar.gz \
-            | sudo tar xz -C /usr/local/bin
+          tarball="difft-${DIFFT_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/Wilfred/difftastic/releases/download/${DIFFT_VERSION}/${tarball}"
+          echo "${DIFFT_SHA256}  ${tarball}" | sha256sum -c -
+          sudo tar --no-same-owner -xzf "$tarball" -C /usr/local/bin difft
+          rm -f "$tarball"
+          difft --version
 
-      - name: Install Node.js tools
+      - name: Install claude-code CLI
         if: steps.checkout_versions.outcome == 'success'
         continue-on-error: true
-        run: npm install -g @anthropic-ai/claude-code @electron/asar prettier
+        # Version-pinned like the SHA-pinned actions above, and like the
+        # triage workflows: this CLI runs with the Anthropic API key, so
+        # a floating `latest` is a supply-chain hole. Bump deliberately.
+        # Its only consumer is the compare-releases step below, which is
+        # currently `if: false`; the pin is what makes re-enabling that
+        # step safe rather than something to remember at the time.
+        run: npm install -g @anthropic-ai/claude-code@2.1.214
 
       - name: Checkout repo for git history
         id: checkout_repo
@@ -294,12 +344,6 @@ jobs:
             echo "sudo dnf install claude-desktop-unofficial"
             echo '```'
             echo ""
-            echo "### AUR (Arch Linux)"
-            echo ""
-            echo '```bash'
-            echo "yay -S claude-desktop-appimage"
-            echo '```'
-            echo ""
             echo "### Manual Download"
             echo ""
             echo "Download \`.deb\`, \`.rpm\`, or \`.AppImage\` from the assets below."
@@ -352,12 +396,6 @@ jobs:
             echo "sudo dnf install claude-desktop-unofficial"
             echo '```'
             echo ""
-            echo "### AUR (Arch Linux)"
-            echo ""
-            echo '```bash'
-            echo "yay -S claude-desktop-appimage"
-            echo '```'
-            echo ""
             echo "### Manual Download"
             echo ""
             echo "Download \`.deb\`, \`.rpm\`, or \`.AppImage\` from the assets below."
@@ -378,6 +416,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Every exit path here is a warning, never a failure: the
+          # reference-source tarball is a convenience asset, and this
+          # job gates the APT/DNF publish jobs.
+          if ! command -v asar >/dev/null 2>&1; then
+            echo "::warning::asar unavailable, skipping reference-source"
+            exit 0
+          fi
           appimage=$(find artifacts/ -name '*amd64*.AppImage' ! -name '*.zsync' | head -1)
           if [[ -z "$appimage" ]]; then
             echo "::warning::No AppImage found, skipping reference-source"
@@ -404,7 +449,7 @@ jobs:
     # from our Releases even if it rotates out of Anthropic's pool.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
 
@@ -425,10 +470,13 @@ jobs:
               exit 1
             }
             echo "Mirroring $official_deb_filename ($arch)..."
-            if ! wget -q -O "$official_deb_filename" "$official_deb_url"; then
+            # Same pool-lag exposure as the build (#859): retry rather
+            # than fail the mirror on one 404.
+            _download_official_deb "$official_deb_url" \
+                "$official_deb_filename" || {
               echo "::error::Failed to download $official_deb_url"
               exit 1
-            fi
+            }
             if ! verify_sha256 "$official_deb_filename" \
                 "$official_deb_sha256" "official $arch .deb"; then
               exit 1
@@ -445,7 +493,7 @@ jobs:
     # RC tags never touch the stable APT repo.
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc')
     needs: [release]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
@@ -470,8 +518,53 @@ jobs:
           name: package-arm64-deb
           path: incoming/
 
+      - name: Checkout AppStream repo scripts
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: src
+          sparse-checkout: scripts/repo
+          persist-credentials: false
+
       - name: Install reprepro
-        run: sudo apt-get update && sudo apt-get install -y reprepro
+        # appstream + appstream-compose provide `appstreamcli compose`
+        # for the DEP-11 catalog (#708).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y reprepro appstream appstream-compose
+
+      - name: Stage DEP-11 (AppStream) catalog
+        # Store search (GNOME Software / App Center / Discover) on a
+        # system that has never installed the package reads DEP-11 from
+        # the repo, not the package's metainfo (#708). Best-effort: a
+        # compose failure must not block the release, and the export hook
+        # then re-lists the catalog already published.
+        continue-on-error: true
+        run: |
+          deb=$(find incoming -name 'claude-desktop-unofficial_*_amd64.deb' | head -1)
+          if [[ -z $deb ]]; then
+            echo "::warning::No amd64 claude-desktop-unofficial .deb; skipping DEP-11"
+            exit 0
+          fi
+          if ! bash src/scripts/repo/appstream-catalog.sh dep11 \
+              "$deb" "$RUNNER_TEMP/dep11"; then
+            rm -rf "$RUNNER_TEMP/dep11"
+            echo "::warning::DEP-11 compose failed; keeping the published catalog"
+          fi
+
+      - name: Install DEP-11 export hook
+        # reprepro only puts files in the signed Release when an export
+        # hook reports them (see scripts/repo/reprepro-dep11-hook.sh).
+        # conf/ lives on gh-pages, so wire the hook in idempotently here.
+        working-directory: apt-repo
+        run: |
+          install -m 755 ../src/scripts/repo/reprepro-dep11-hook.sh \
+            conf/reprepro-dep11-hook.sh
+          if ! grep -q '^DebIndices:' conf/distributions; then
+            sed -i '/^Codename: stable$/a DebIndices: Packages Release . .gz reprepro-dep11-hook.sh' \
+              conf/distributions
+          fi
+          grep -q '^DebIndices: .*reprepro-dep11-hook.sh$' conf/distributions \
+            || { echo "::error::conf/distributions DebIndices does not run the DEP-11 hook"; exit 1; }
 
       - name: Import GPG key
         uses: crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec # v6
@@ -490,6 +583,10 @@ jobs:
 
       - name: Add packages to repository
         working-directory: apt-repo
+        env:
+          # Read by conf/reprepro-dep11-hook.sh on every export. Absent
+          # staging makes the hook re-list the published catalog.
+          DEP11_STAGING: ${{ runner.temp }}/dep11
         run: |
           # incoming/ carries our renamed claude-desktop-unofficial .debs
           # plus the transitional dummy claude-desktop_<ver>_all.deb
@@ -592,9 +689,12 @@ jobs:
           # can't be set (DNS points at Cloudflare, not Pages, so Pages
           # can't provision its own cert). Cloudflare/Worker answers
           # both schemes, so http vs https is cosmetic here.
+          # The Worker percent-encodes the tag's '+' as %2B (#898);
+          # accept either form so the check tracks the tag, not its
+          # encoding (#900).
           expected_hops=(
             "https?://${WORKER_DOMAIN}/"
-            "https://github\\.com/aaddrick/claude-desktop-debian/releases/download/v${repoVer}\\+claude${claudeVer}/"
+            "https://github\\.com/aaddrick/claude-desktop-debian/releases/download/v${repoVer}(\\+|%2B)claude${claudeVer}/"
             "https://(objects|release-assets)\\.githubusercontent\\.com/"
           )
           url="$deb_url"
@@ -630,7 +730,7 @@ jobs:
     # RC tags never touch the stable DNF repo.
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc')
     needs: [release, update-apt-repo]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
@@ -655,8 +755,20 @@ jobs:
           name: package-arm64-rpm
           path: incoming/
 
+      - name: Checkout AppStream repo scripts
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: src
+          sparse-checkout: scripts/repo
+          persist-credentials: false
+
       - name: Install createrepo_c and rpm-sign
-        run: sudo apt-get update && sudo apt-get install -y createrepo-c rpm
+        # appstream + appstream-compose + cpio feed the repodata
+        # appstream records (#708).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y createrepo-c rpm cpio \
+            appstream appstream-compose
 
       - name: Import GPG key
         id: import_gpg
@@ -707,6 +819,18 @@ jobs:
 
               echo "Generating repodata for $arch..."
               createrepo_c --update "rpm/$arch/"
+
+              # AppStream records so store search finds the package
+              # before it is installed (#708). Added before repomd.xml is
+              # signed below. Best-effort: never blocks the release.
+              as_rpm=$(find "rpm/$arch" -name 'claude-desktop-unofficial-*.rpm' | head -1)
+              if [[ -n $as_rpm ]] \
+                  && bash ../src/scripts/repo/appstream-catalog.sh rpm \
+                    "$as_rpm" "rpm/$arch"; then
+                echo "AppStream records added for $arch"
+              else
+                echo "::warning::AppStream compose failed for $arch; repodata published without it"
+              fi
 
               # Sign repodata. Trailing '!' on keyid forces gpg to use
               # the primary key; without it gpg picks the most recent
@@ -834,9 +958,12 @@ jobs:
           # can't be set (DNS points at Cloudflare, not Pages, so Pages
           # can't provision its own cert). Cloudflare/Worker answers
           # both schemes, so http vs https is cosmetic here.
+          # The Worker percent-encodes the tag's '+' as %2B (#898);
+          # accept either form so the check tracks the tag, not its
+          # encoding (#900).
           expected_hops=(
             "https?://${WORKER_DOMAIN}/"
-            "https://github\\.com/aaddrick/claude-desktop-debian/releases/download/v${repoVer}\\+claude${claudeVer}/"
+            "https://github\\.com/aaddrick/claude-desktop-debian/releases/download/v${repoVer}(\\+|%2B)claude${claudeVer}/"
             "https://(objects|release-assets)\\.githubusercontent\\.com/"
           )
           url="$rpm_url"
@@ -865,125 +992,74 @@ jobs:
 
           echo "DNF smoke test passed: chain validated, file matches Releases asset"
 
-  update-aur-repo:
-    name: Update AUR Package
-    # RC tags never touch the AUR package.
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc')
-    needs: [release]
-    runs-on: ubuntu-latest
+  # A tag push is the release, and nobody watches the Actions tab for
+  # it: the v3.2.4+claude2.2553.0 build died on a pool-lag 404 and went
+  # unnoticed until the next day's bump superseded it (#859). When any
+  # job in the tag chain fails, open one tracking issue per tag (or
+  # append to it on a re-run) so the failure lands in the inbox. Same
+  # shape as the apt-repo-heartbeat issue. `always()` keeps this job
+  # alive when an upstream job failed; the `contains` keeps it quiet
+  # when nothing did (skipped publish jobs are not failures).
+  report-tag-failure:
+    name: Report tag build failure
+    runs-on: ubuntu-24.04
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      contains(needs.*.result, 'failure')
+    needs:
+      - test-flags
+      - build
+      - test-artifacts
+      - test-artifacts-arm64
+      - release
+      - mirror-official-deb
+      - update-apt-repo
+      - update-dnf-repo
+    permissions:
+      issues: write
 
     steps:
-      - name: Download AMD64 AppImage artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Open or update the tag's failure issue
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          TAG: ${{ github.ref_name }}
         with:
-          name: package-amd64-appimage
-          path: artifacts/
-
-      - name: Extract version components from tag
-        id: version
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          # Tag format: v1.3.8+claude1.1.799
-          # pkgver for AUR: 1.3.8+claude1.1.799
-          pkgver="${tag#v}"
-          # Wrapper version: 1.3.8 (before +claude)
-          wrapper_ver="${pkgver%%+claude*}"
-          # Claude version: 1.1.799 (after +claude)
-          claude_ver="${pkgver#*+claude}"
-          # AppImage filename:
-          # claude-desktop-unofficial-{claude_ver}-{wrapper_ver}-amd64.AppImage
-          # (the AUR *package* stays claude-desktop-appimage; only the
-          # release asset it downloads carries the -unofficial name)
-          appimage_name="claude-desktop-unofficial-${claude_ver}-${wrapper_ver}-amd64.AppImage"
-
-          echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
-          echo "appimage_name=$appimage_name" >> "$GITHUB_OUTPUT"
-          echo "Tag: $tag"
-          echo "pkgver: $pkgver"
-          echo "AppImage name: $appimage_name"
-
-      - name: Compute AppImage checksum
-        id: checksum
-        env:
-          APPIMAGE_NAME: ${{ steps.version.outputs.appimage_name }}
-        run: |
-          appimage="artifacts/${APPIMAGE_NAME}"
-          if [[ ! -f "$appimage" ]]; then
-            echo "::error::Expected AppImage not found: ${APPIMAGE_NAME}"
-            echo "Available artifacts:"
-            ls -la artifacts/
-            exit 1
-          fi
-          sha256=$(sha256sum "$appimage" | awk '{print $1}')
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          echo "AppImage: ${APPIMAGE_NAME}"
-          echo "SHA256: $sha256"
-
-      - name: Configure SSH for AUR
-        env:
-          AUR_SSH_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-        run: |
-          if [[ -z "$AUR_SSH_KEY" ]]; then
-            echo "::error::AUR_SSH_PRIVATE_KEY secret is not configured"
-            exit 1
-          fi
-          mkdir -p ~/.ssh
-          echo "$AUR_SSH_KEY" > ~/.ssh/aur
-          chmod 600 ~/.ssh/aur
-          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
-          cat > ~/.ssh/config <<-'EOF'
-          Host aur.archlinux.org
-            IdentityFile ~/.ssh/aur
-            User aur
-          EOF
-          chmod 600 ~/.ssh/config
-
-      - name: Clone AUR repository
-        run: |
-          git clone ssh://aur@aur.archlinux.org/claude-desktop-appimage.git aur-repo
-
-      - name: Generate PKGBUILD from template
-        working-directory: aur-repo
-        env:
-          PKGVER: ${{ steps.version.outputs.pkgver }}
-          APPIMAGE_NAME: ${{ steps.version.outputs.appimage_name }}
-          SHA256: ${{ steps.checksum.outputs.sha256 }}
-        run: |
-          if [[ ! -f PKGBUILD.template ]]; then
-            echo "::error::PKGBUILD.template not found in AUR repository"
-            exit 1
-          fi
-
-          sed \
-            -e "s/%%PKGVER%%/${PKGVER}/" \
-            -e "s/%%APPIMAGE_NAME%%/${APPIMAGE_NAME}/" \
-            -e "s/%%SHA256_APPIMAGE%%/${SHA256}/" \
-            PKGBUILD.template > PKGBUILD
-
-      - name: Generate .SRCINFO
-        working-directory: aur-repo
-        run: |
-          docker run --rm -v "$PWD":/pkg -w /pkg archlinux:base bash -c "
-            useradd -m builder
-            chown builder:builder /pkg
-            find /pkg -maxdepth 1 -not -name .git -not -path /pkg -exec chown -R builder:builder {} +
-            su builder -c 'makepkg --printsrcinfo > .SRCINFO'
-          "
-          # Restore ownership after docker (container uid may differ from runner)
-          sudo chown -R "$(id -u):$(id -g)" .
-
-      - name: Commit and push to AUR
-        working-directory: aur-repo
-        env:
-          PKGVER: ${{ steps.version.outputs.pkgver }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add PKGBUILD .SRCINFO
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-            exit 0
-          fi
-          git commit -m "Update to v${PKGVER}"
-          git push
-
+          script: |
+            const tag = process.env.TAG;
+            const needs = JSON.parse(process.env.NEEDS);
+            const failed = Object.entries(needs)
+              .filter(([, job]) => job.result === 'failure')
+              .map(([name]) => `\`${name}\``);
+            const label = 'release-failure';
+            const title = `Tag build failed: ${tag}`;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              `Tag \`${tag}\` failed at ${new Date().toISOString()}.`,
+              `Failed jobs: ${failed.join(', ')}`,
+              `Run: ${runUrl}`,
+              '',
+              'Runbook: RELEASING.md § "A tag build fails".',
+            ].join('\n');
+            const { data: open } = await github.rest.issues.listForRepo({
+              ...context.repo,
+              labels: label,
+              state: 'open',
+              per_page: 100,
+            });
+            const existing = open.find((issue) => issue.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                ...context.repo,
+                title,
+                body,
+                labels: [label],
+              });
+            }

@@ -54,6 +54,15 @@ SHIM
 	unset MOCK_LOGINCTL_TYPE
 	unset MOCK_LOGINCTL_EXIT
 	unset MOCK_LOGINCTL_TRACE
+	# Same for the launcher's own CLAUDE_* knobs (#997): an exported
+	# CLAUDE_DISABLE_GPU=1 adds the very flags the 'NOT added' tests
+	# assert are absent.
+	unset CLAUDE_DISABLE_GPU
+	unset CLAUDE_USE_WAYLAND
+	unset CLAUDE_FORCE_SANDBOX
+	unset CLAUDE_PASSWORD_STORE
+	unset CLAUDE_GTK_IM_MODULE
+	unset CLAUDE_TRAY_USE_DARK_ICON
 
 	# shellcheck disable=SC1090
 	source "$LAUNCHER_COMMON"
@@ -103,7 +112,8 @@ args_count() {
 	build_electron_args deb
 
 	args_contain '--disable-gpu'
-	args_contain '--disable-software-rasterizer'
+	run args_contain '--disable-software-rasterizer'
+	[[ "$status" -ne 0 ]]
 	grep -q 'XRDP session detected' "$log_file"
 }
 
@@ -114,7 +124,8 @@ args_count() {
 	build_electron_args deb
 
 	args_contain '--disable-gpu'
-	args_contain '--disable-software-rasterizer'
+	run args_contain '--disable-software-rasterizer'
+	[[ "$status" -ne 0 ]]
 	grep -q 'XRDP session detected' "$log_file"
 }
 
@@ -126,7 +137,7 @@ args_count() {
 	build_electron_args deb
 
 	[[ "$(args_count '--disable-gpu')" -eq 1 ]]
-	[[ "$(args_count '--disable-software-rasterizer')" -eq 1 ]]
+	[[ "$(args_count '--disable-software-rasterizer')" -eq 0 ]]
 	[[ "$(grep -c 'XRDP session detected' "$log_file")" -eq 1 ]]
 }
 
