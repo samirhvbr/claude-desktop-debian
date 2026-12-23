@@ -30,6 +30,20 @@ Where this fork's CI runs: [`docs/ci.md`](docs/ci.md).
 Newest first. Each `##` heading is literally the commit subject. The upstream's
 own changelog, where it has one, is left alone: it is their record, not ours.
 
+## 0.1.1 - update.sh merges the upstream instead of requiring a fast-forward
+
+`update.sh` ran `git merge --ff-only upstream/main`. This fork's `main` has
+commits of its own, so that command could never succeed and the script stopped
+there, before the build. It now does a normal merge, which is how
+[ADR-023][adr] says a sync comes in. If the merge fails, the script undoes it,
+leaves `main` where it was and exits with an error. When the merge brings
+something in, it reminds you to bump this file and prints the upstream point
+to record.
+
+Tested in throwaway repositories, with the build and the install switched off:
+the upstream ahead of a fork with its own commits, a second run with nothing
+new, and a conflict. The old script failed all three.
+
 ## 0.1.1 - sync the fork with upstream v3.3.26+claude19.39161.7
 
 Merged upstream `main` at `d5637719`, tagged `v3.3.26+claude19.39161.7`, 695
