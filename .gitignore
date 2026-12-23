@@ -17,9 +17,15 @@ Thumbs.db
 
 *.AppImage
 *.desktop
+# ...except the upstream-written service menus used as test fixtures
+!tests/fixtures/file-manager-entries/*.desktop
 *.deb
 *.exe
 
+
+# Python bytecode (tests import the tools/*.py helpers)
+__pycache__/
+*.pyc
 
 # Test build output
 test-build/

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 #===============================================================================
 # Official Claude Desktop .deb acquisition: resolve, download, verify,
 # extract. Replaced the Windows-installer download path in the v3.0.0
@@ -22,11 +23,11 @@ OFFICIAL_APT_BASE='https://downloads.claude.ai/claude-desktop/apt/stable'
 
 # Pinned artifact per architecture, seeded from the Packages indexes on
 # 2026-07-04. Bumped by check-claude-version after the rebase lands.
-OFFICIAL_DEB_VERSION='1.18286.2'
-OFFICIAL_DEB_POOL_AMD64='pool/main/c/claude-desktop/claude-desktop_1.18286.2_amd64.deb'
-OFFICIAL_DEB_SHA256_AMD64='56fa5de053e0a68dc7583677857bedcf4219b19d90201400e0237b7d74d512f1'
-OFFICIAL_DEB_POOL_ARM64='pool/main/c/claude-desktop/claude-desktop_1.18286.2_arm64.deb'
-OFFICIAL_DEB_SHA256_ARM64='38c65a1226dccc75a6b2418b9d4c064f4f9dc5331f89608aedd554d87d529ba3'
+OFFICIAL_DEB_VERSION='19.56994.1'
+OFFICIAL_DEB_POOL_AMD64='pool/main/c/claude-desktop/claude-desktop_19.56994.1_amd64.deb'
+OFFICIAL_DEB_SHA256_AMD64='6e21df9869669ed53585bf2c6d16e8b8d8f07a5eb26d259f2bd3b2490fe887b0'
+OFFICIAL_DEB_POOL_ARM64='pool/main/c/claude-desktop/claude-desktop_19.56994.1_arm64.deb'
+OFFICIAL_DEB_SHA256_ARM64='1d48503d285e4327775e5caf5b402f8f0fa7137ecf260ba12174ad8628b86427'
 
 # Set official_deb_url/sha256/filename from the pinned block for the
 # current (or given) architecture.
@@ -51,6 +52,49 @@ official_deb_pin() {
 
 	official_deb_url="$OFFICIAL_APT_BASE/$pool_path"
 	official_deb_filename="${pool_path##*/}"
+}
+
+# Is a pool file actually fetchable, not merely listed? The official
+# Packages index can run ahead of the CDN serving the pool: the
+# 2.2553.0 arm64 entry was indexed (so the cross-arch gate passed and
+# the tag was cut) while the .deb itself still answered 404, and the
+# tag build died on it (#859). A HEAD probe, no body. Used by
+# check-claude-version before it tags; never by the pinned build.
+# Usage: official_deb_pool_ready POOL_PATH
+official_deb_pool_ready() {
+	local pool_path="$1"
+
+	[[ -n $pool_path ]] || return 1
+	curl -fsSI --max-time 30 -o /dev/null "$OFFICIAL_APT_BASE/$pool_path"
+}
+
+# Download URL to DEST, retrying on failure with a doubling delay. One
+# attempt is the wrong shape against the pool lag above: the file
+# usually turns up minutes after its index entry. Attempts and the
+# first delay are env-tunable so tests don't sleep. A failed attempt's
+# partial file is removed so the caller never sees a truncated .deb.
+# Usage: _download_official_deb URL DEST
+_download_official_deb() {
+	local url="$1" dest="$2"
+	local attempts="${OFFICIAL_DEB_DL_ATTEMPTS:-5}"
+	local delay="${OFFICIAL_DEB_DL_DELAY:-15}"
+	local try
+
+	for (( try = 1; try <= attempts; try++ )); do
+		if wget -q --show-progress -O "$dest" "$url"; then
+			return 0
+		fi
+		rm -f "$dest"
+		if (( try < attempts )); then
+			echo "Download attempt $try/$attempts failed;" \
+				"retrying in ${delay}s..." >&2
+			sleep "$delay"
+			delay=$(( delay * 2 ))
+		fi
+	done
+
+	echo "Failed to download $url after $attempts attempts" >&2
+	return 1
 }
 
 # Query the official Packages index for the newest claude-desktop entry.
@@ -84,6 +128,9 @@ resolve_official_deb() {
 		return 1
 	fi
 
+	# sha256 is read by check-claude-version.yml; size is part of the
+	# documented output above.
+	# shellcheck disable=SC2034
 	IFS=$'\t' read -r resolved_official_version resolved_official_filename \
 		resolved_official_sha256 resolved_official_size <<< "$newest"
 
@@ -139,8 +186,8 @@ _control_field() {
 fetch_official_deb() {
 	section_header 'Download the official Claude Desktop .deb'
 
-	official_deb_pin || exit 1
-	local claude_deb_path="$work_dir/$official_deb_filename"
+	official_deb_pin "$architecture" || exit 1
+	local claude_deb_path="${work_dir:?}/$official_deb_filename"
 
 	if [[ -n ${local_deb_path:-} ]]; then
 		echo "Using local official .deb: $local_deb_path"
@@ -153,11 +200,8 @@ fetch_official_deb() {
 	else
 		echo "Downloading official Claude Desktop $OFFICIAL_DEB_VERSION" \
 			"for $architecture..."
-		if ! wget -q --show-progress -O "$claude_deb_path" \
-			"$official_deb_url"; then
-			echo "Failed to download $official_deb_url" >&2
-			exit 1
-		fi
+		_download_official_deb "$official_deb_url" "$claude_deb_path" \
+			|| exit 1
 		echo "Download complete: $official_deb_filename"
 
 		if ! verify_sha256 "$claude_deb_path" "$official_deb_sha256" \
@@ -196,7 +240,9 @@ fetch_official_deb() {
 	# The dependency contract differs per arch (e.g. qemu-system-x86 vs
 	# qemu-system-arm); packaging re-emits it verbatim rather than
 	# hardcoding a copy.
+	# shellcheck disable=SC2034  # build.sh exports it for packaging
 	official_deb_depends=$(_control_field "$control_path" Depends)
+	# shellcheck disable=SC2034  # build.sh exports it for packaging
 	official_deb_recommends=$(_control_field "$control_path" Recommends)
 
 	if [[ ! -d "$claude_extract_dir/usr/lib/claude-desktop" ]]; then

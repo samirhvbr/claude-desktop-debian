@@ -91,7 +91,10 @@ When investigating bugs, search these files based on the issue category:
 | CI/workflow issues | `.github/workflows/` directory |
 
 The **reference source** (`/tmp/ref-source/app-extracted/`) contains the beautified Claude Desktop JavaScript. Use it to understand the original behavior that the build script patches or wraps. Key files:
-- `.vite/build/index.js` — main process
+- `.vite/build/index.js` — main-process entry stub (since 1.19367.0 it
+  just `require()`s the code-split main chunk below)
+- `.vite/build/index.chunk-<hash>.js` — main process (the real code;
+  grep here, not `index.js`, for main-process behavior)
 - `.vite/build/mainWindow.js` — main window preload
 - `.vite/build/mainView.js` — main view preload
 
@@ -154,7 +157,7 @@ claude-desktop-debian repackages Anthropic's Claude Desktop (an Electron app dis
 1. Downloads the Windows installer (contains app.asar with the Electron app source)
 2. Extracts and patches the JavaScript for Linux compatibility
 3. Packages into .deb, .rpm, and .AppImage formats
-4. Distributes via GitHub Releases, APT repo, DNF repo, and AUR
+4. Distributes via GitHub Releases, APT repo, and DNF repo (no longer the AUR)
 
 Common issue categories:
 - **Build failures**: build.sh errors, missing dependencies, architecture-specific issues

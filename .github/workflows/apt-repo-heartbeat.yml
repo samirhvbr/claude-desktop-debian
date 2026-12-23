@@ -21,6 +21,11 @@ permissions:
 
 jobs:
   ping:
+    # Forks inherit this schedule; skip scheduled runs outside
+    # upstream. Manual workflow_dispatch still runs in a fork.
+    if: >-
+      github.event_name != 'schedule' ||
+      github.repository == 'aaddrick/claude-desktop-debian'
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +34,7 @@ jobs:
         # that migrates legacy apt installs; its Worker redirect goes
         # via releases/latest and gets one extra hop.
         format: [deb, rpm, deb-transitional]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       WORKER_DOMAIN: pkg.claude-desktop-debian.dev
       GH_TOKEN: ${{ github.token }}
